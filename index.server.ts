@@ -17,12 +17,13 @@ import {
 import { Manager } from "./server/manager.ts";
 import { dataRoot, paseoHome } from "./server/paths.ts";
 
-// 双栈域名在本机 IPv6 路由黑洞时（如 WSL2 下 api.telegram.org：AAAA 可解析但 SYN 无响应，
-// node 连接竞速 ~400ms 内以 ETIMEDOUT 失败且不回退 v4）所有渠道出站全部瘫痪。
-// 实测（node v24）：dns ipv4first + 关闭 autoSelectFamily 竞速后 fetch api.telegram.org 200。
-// 只影响解析顺序偏好：仅有 AAAA 的域名仍走 IPv6，无副作用。
-dns.setDefaultResultOrder("ipv4first");
-net.setDefaultAutoSelectFamily(false);
+// 双栈域名在部分环境存在 IPv6 黑洞（如 WSL2 下仅 IPv4 可达），而带不可达 A 记录的多地址
+// 代理池需要 Node Happy Eyeballs（autoSelectFamily）自动故障转移到可用地址。因此默认保留
+// Node 原生双栈竞速回退，仅在显式设置 PASEO_IM_IPV4_FIRST=1 时切换为 ipv4first。
+if (process.env.PASEO_IM_IPV4_FIRST === "1") {
+  dns.setDefaultResultOrder("ipv4first");
+  net.setDefaultAutoSelectFamily(false);
+}
 
 export default function contribute(server: PluginServerContext) {
   const manager = new Manager(paseoHome, dataRoot);
