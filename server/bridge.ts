@@ -318,11 +318,13 @@ export class Bridge {
           }
           draft.seenMessageIds = [...draft.seenMessageIds.slice(-999), message.messageId];
         });
-        this.deps.queue.run(
-          `conversation:${keyOf(message)}`,
-          () => this.deliver(message.messageId),
-          this.deps.signal,
-        );
+        this.deps.queue
+          .run(
+            `conversation:${keyOf(message)}`,
+            () => this.deliver(message.messageId),
+            this.deps.signal,
+          )
+          .catch(() => {});
         return;
       }
     }
@@ -355,11 +357,13 @@ export class Bridge {
       const conversation = draft.conversations[keyOf(message)];
       if (conversation) conversation.updatedAt = now;
     });
-    this.deps.queue.run(
-      `conversation:${keyOf(message)}`,
-      () => this.deliver(message.messageId),
-      this.deps.signal,
-    );
+    this.deps.queue
+      .run(
+        `conversation:${keyOf(message)}`,
+        () => this.deliver(message.messageId),
+        this.deps.signal,
+      )
+      .catch(() => {});
   }
 
   private progress(job: Job): ProgressSink {
