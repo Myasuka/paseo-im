@@ -83,7 +83,7 @@ function captureLogs(): LoaderLogs {
 test("loader：合法契约文件载入，原子改写后热更新（debounce）", async () => {
   const { dir, file } = await tempContractDir();
   const captured = captureLogs();
-  const loader = new BotsContractLoader({ file, log: captured.log, debounceMs: 25 });
+  const loader = new BotsContractLoader({ file, log: captured.log, debounceMs: 25, pollMs: 50 });
   try {
     await writeAtomic(file, doc([entry()]));
     await loader.start();
@@ -124,7 +124,7 @@ test("loader：version 非 bots-contract/v1 忽略（空注册表 + breadcrumb�
 test("loader：坏 JSON 容错为空注册表，修复后热载恢复", async () => {
   const { dir, file } = await tempContractDir();
   const captured = captureLogs();
-  const loader = new BotsContractLoader({ file, log: captured.log, debounceMs: 25 });
+  const loader = new BotsContractLoader({ file, log: captured.log, debounceMs: 25, pollMs: 50 });
   try {
     await writeFile(file, "{ not json", "utf8");
     await loader.start();

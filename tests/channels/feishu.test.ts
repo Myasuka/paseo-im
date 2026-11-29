@@ -482,10 +482,29 @@ test("normalize：同一 message_id 去重只投递一次；重启后状态文�
   assert.equal(second.received.length, 1);
 });
 
-test("normalize：机器人自身消息与噪音不投递", async () => {
+test("normalize：机器人自身消息、群内其他 app 机器人 @ 消息与噪音不投递", async () => {
   const harness = await createHarness();
   await harness.adapter.start();
   await harness.dispatcher.emit(dmEvent("om_bot1", {}, { sender_type: "app" }));
+  await harness.dispatcher.emit(
+    groupEvent(
+      "om_monitor_bot_at",
+      {
+        content: JSON.stringify({ text: "@_user_1 告警：CPU > 95%" }),
+        mentions: [{ key: "@_user_1", id: { open_id: BOT_OPEN_ID }, name: "Paseo" }],
+      },
+      { sender_type: "app", sender_id: { open_id: "ou_monitor_bot" } },
+    ),
+  );
+  await harness.dispatcher.emit(
+    groupEvent(
+      "om_self_no_type",
+      {
+        content: JSON.stringify({ text: "自身回环" }),
+      },
+      { sender_type: undefined, sender_id: { open_id: BOT_OPEN_ID } },
+    ),
+  );
   await harness.dispatcher.emit(
     groupEvent("om_share1", { message_type: "share_chat", content: JSON.stringify({ chat_id: "oc_x" }) }),
   );

@@ -61,8 +61,11 @@ class SqlGate {
   call(at: number): Promise<void> {
     if (this.#count >= at) return Promise.resolve();
     let resolve!: () => void;
+    const keepalive = setInterval(() => {}, 25);
     const promise = new Promise<void>((r) => {
       resolve = r;
+    }).finally(() => {
+      clearInterval(keepalive);
     });
     this.#waiters.push({ at, resolve });
     return promise;

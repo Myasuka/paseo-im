@@ -950,7 +950,7 @@ export class FeishuAdapter implements ChannelAdapter {
     const message = event?.message ?? null;
     const sender = event?.sender ?? null;
     if (!message || !sender) return;
-    // 机器人自身消息不 emit。
+    // 机器人/应用自身消息不 emit，防止监控机器人或自身回环触发群内 @ 死循环。
     if (sender.sender_type === "app") return;
     const chatType = message.chat_type;
     if (chatType !== "p2p" && chatType !== "group") return;
@@ -959,6 +959,7 @@ export class FeishuAdapter implements ChannelAdapter {
       nonEmpty(sender.sender_id?.open_id) ??
       nonEmpty(sender.sender_id?.union_id) ??
       nonEmpty(sender.sender_id?.user_id);
+    if (this.#botOpenId !== null && senderId === this.#botOpenId) return;
     // p2p 用 open_id 作会话标识（发送时 receive_id_type=open_id），群聊用 chat_id。
     const chatId = chatType === "group" ? nonEmpty(message.chat_id) : senderId;
     if (!messageId || !senderId || !chatId) return;

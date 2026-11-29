@@ -6,11 +6,26 @@ import { sleep } from "./files.ts";
 export type Agent = PaseoAgentHandle;
 export type WaitResult = PaseoAgentRunResult;
 
+function isAgentUnavailableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /not found|does not exist|unknown agent|missing|找不到|不存在|已删除|已归档/i.test(message);
+}
+
+export type LinkedAgentCheck =
+  | { ok: true; snapshot: NonNullable<Awaited<ReturnType<Agent["refresh"]>>> }
+  | { ok: false; reason: "missing" | "archived" | "unrecoverable"; message: string };
+
 /** A stored `closed` snapshot is not necessarily unavailable: reading the
  * timeline lets Paseo resume the saved session without sending a prompt. */
 export async function refreshLinkedAgent(agent: Agent) {
-  let snapshot = await agent.refresh();
-  if (snapshot && !snapshot.agent.archivedAt && snapshot.agent.status === "closed") {
+  let snapshot: Awaited<ReturnType<Agent["refresh"]>>;
+  try {
+    snapshot = await agent.refresh();
+  } catch (error) {
+    if (isAgentUnavailableError(error)) return null;
+    throw error;
+  }
+  if (snapshot && snapshot.agent?.id && !snapshot.agent.archivedAt && snapshot.agent.status === "closed") {
     const timeline = await agent.timeline.refetch({ direction: "tail", limit: 1 });
     if (timeline.error) {
       throw new UserFacingError("关联的 Paseo 聊天无法恢复，请先在 Paseo 中检查其提供方与工作区。");
@@ -18,6 +33,48 @@ export async function refreshLinkedAgent(agent: Agent) {
     snapshot = await agent.refresh();
   }
   return snapshot;
+}
+
+export async function inspectLinkedAgent(agent: Agent, agentId: string = agent.id): Promise<LinkedAgentCheck> {
+  const shortId = agentId.slice(0, 12);
+  let snapshot: Awaited<ReturnType<Agent["refresh"]>>;
+  try {
+    snapshot = await refreshLinkedAgent(agent);
+  } catch (error) {
+    if (error instanceof UserFacingError) {
+      return { ok: false, reason: "unrecoverable", message: error.message };
+    }
+    if (isAgentUnavailableError(error)) {
+      return {
+        ok: false,
+        reason: "missing",
+        message: `所绑定的 Paseo 聊天（${shortId}）不存在或已删除，请在 Paseo → IM 中重新绑定有效聊天。`,
+      };
+    }
+    throw error;
+  }
+  if (!snapshot || !snapshot.agent || !snapshot.agent.id) {
+    return {
+      ok: false,
+      reason: "missing",
+      message: `所绑定的 Paseo 聊天（${shortId}）不存在或不可用，请在 Paseo → IM 中重新绑定有效聊天。`,
+    };
+  }
+  if (snapshot.agent.archivedAt) {
+    return {
+      ok: false,
+      reason: "archived",
+      message: `所绑定的 Paseo 聊天（${shortId}）已归档，请在 Paseo → IM 中重新绑定有效聊天。`,
+    };
+  }
+  if (snapshot.agent.status === "closed") {
+    return {
+      ok: false,
+      reason: "unrecoverable",
+      message: `所绑定的 Paseo 聊天（${shortId}）已关闭且无法恢复，请重新绑定或检查其提供方。`,
+    };
+  }
+  return { ok: true, snapshot };
 }
 
 export function abortable<T>(task: Promise<T>, signal: AbortSignal, label = "接收器已停止"): Promise<T> {

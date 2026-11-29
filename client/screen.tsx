@@ -357,19 +357,36 @@ function ConnectionDetail({
   const [name, setName] = useState(config.name);
   const [enabled, setEnabled] = useState(config.enabled);
   const [target, setTarget] = useState<Target | null>(config.target);
+  const [groupTarget, setGroupTarget] = useState<Target | null>(config.groupTarget ?? null);
   const [bindings, setBindings] = useState<Record<string, Target>>(config.bindings as Record<string, Target>);
   const [policy, setPolicy] = useState<Policy>(config.policy);
+  const [secretUpdates, setSecretUpdates] = useState<Record<string, string>>({});
   const [scope, setScope] = useState("default");
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const spec = CHANNEL_LIST.find((entry) => entry.id === config.channel)!;
+  const secretFields = spec.fields.filter((field) => field.secure);
   const status = statusText(view);
 
   const save = async () => {
     setError(null);
     setNotice(null);
     try {
-      await client.rpc(saveRpc, { id: config.id, revision: config.revision, name, enabled, target, bindings, policy });
+      const secretsPayload = Object.fromEntries(
+        Object.entries(secretUpdates).filter(([, value]) => value.trim().length > 0),
+      );
+      await client.rpc(saveRpc, {
+        id: config.id,
+        revision: config.revision,
+        name,
+        enabled,
+        target,
+        groupTarget,
+        bindings,
+        policy,
+        ...(Object.keys(secretsPayload).length > 0 ? { secrets: secretsPayload } : {}),
+      });
+      setSecretUpdates({});
       setNotice("已保存");
       onRefresh();
     } catch (cause) {
@@ -397,9 +414,10 @@ function ConnectionDetail({
     }
   };
 
-  const currentTarget = scope === "default" ? target : bindings[scope] ?? null;
+  const currentTarget = scope === "default" ? target : scope === "groupDefault" ? groupTarget : bindings[scope] ?? null;
   const scopeOptions = [
-    { value: "default", label: "默认去向" },
+    { value: "default", label: "默认去向（私聊）" },
+    { value: "groupDefault", label: "群聊默认去向（隔离）" },
     ...view.conversations.map((conversation) => ({ value: conversation.key, label: conversation.title ?? conversation.key })),
   ];
 
@@ -425,6 +443,23 @@ function ConnectionDetail({
         </SettingsCard>
       </SettingsSection>
 
+      {secretFields.length ? (
+        <SettingsSection title="更新凭据密钥">
+          <SettingsCard>
+            {secretFields.map((field) => (
+              <SecureField
+                key={field.key}
+                theme={theme}
+                label={field.label}
+                hint="留空表示保持当前已保存密钥不变"
+                placeholder="输入新密钥以覆盖保存"
+                onTextChange={(value) => setSecretUpdates((current) => ({ ...current, [field.key]: value }))}
+              />
+            ))}
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
+
       {spec.pairing ? (
         <PairingPanel theme={theme} spec={spec} client={client} connectionId={config.id} onRefresh={onRefresh} />
       ) : null}
@@ -443,6 +478,7 @@ function ConnectionDetail({
             target={currentTarget}
             onChange={(next) => {
               if (scope === "default") setTarget(next);
+              else if (scope === "groupDefault") setGroupTarget(next);
               else if (next) setBindings((current) => ({ ...current, [scope]: next }));
               else
                 setBindings((current) => {

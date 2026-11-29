@@ -3,7 +3,7 @@
   "name": "IM",
   "description": "Connect Feishu, WeChat, DingTalk, WeCom, QQ, Slack, Telegram, Discord, WhatsApp, iMessage and Matrix bots to Paseo agents.",
   "requirements": {
-    "paseo": ">=0.16.0 <0.17.0"
+    "paseo": ">=0.16.0 <0.19.0"
   },
   "build": [
     [

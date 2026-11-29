@@ -51,6 +51,7 @@ const common = {
   name: z.string().trim().min(1).max(80),
   enabled: z.boolean(),
   target: targetSchema.nullable(),
+  groupTarget: targetSchema.nullable().optional(),
   policy: policySchema,
   bindings: z.record(convKeySchema, targetSchema).default({}),
   revision: z.number().int().nonnegative(),

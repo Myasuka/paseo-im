@@ -6,9 +6,9 @@ import type { ImSettings } from "../shared/settings.ts";
 import type { PaseoImTargetEntry } from "./bots-contract.ts";
 import { conversationKey as keyOf, type NormalizedMessage } from "../shared/model.ts";
 import {
+  inspectLinkedAgent,
   questionAnswers,
   questionText,
-  refreshLinkedAgent,
   waitForAnswerTurn,
   waitForTask,
   type ParsedQuestion,
@@ -77,14 +77,16 @@ export class Bridge {
    *  防线①：收件人=ownerPairing.ownerChatId only（未配对=无通道，静默跳过）。
    *  通知文本只拼 allowlist 字段（bots+ 侧已脱敏）；发送失败降级 breadcrumb（watermark 不推进→下轮重试）。 */
   startOutboxPolling(pollMs = 30_000): void {
-    if (this.outboxTimer) return;
+    if (this.outboxTimer || this.deps.signal?.aborted) return;
     this.outboxTimer = setInterval(() => {
       void this.pollOutbox().catch((error) => {
         this.deps.log("warn", `[bots-plus-outbox] 轮询失败：${error instanceof Error ? error.message : String(error)}`);
       });
     }, pollMs);
+    this.outboxTimer.unref?.();
     this.deps.signal?.addEventListener("abort", () => {
       clearInterval(this.outboxTimer);
+      this.outboxTimer = undefined;
     }, { once: true });
   }
 
@@ -510,6 +512,7 @@ export class Bridge {
         this.deps.state,
         job.conversationKey,
         "",
+        job.chatId,
       );
       job = this.deps.state.updateJob(job.messageId, { agentId: prepared.agentId, routeKey: job.conversationKey }) ?? job;
     }
@@ -530,11 +533,11 @@ export class Bridge {
     return this.deps.queue.run(`agent:${job.agentId}`, async () => {
       const agent = api.agents.ref(job.agentId!);
       if (!job.questionReply && job.dispatch !== "sent") {
-        const snapshot = await refreshLinkedAgent(agent);
-        if (!snapshot || snapshot.agent.archivedAt || snapshot.agent.status === "closed") {
-          throw new UserFacingError("关联的 Paseo 聊天当前不可用。");
+        const check = await inspectLinkedAgent(agent, job.agentId!);
+        if (!check.ok) {
+          throw new UserFacingError(check.message);
         }
-        if (snapshot.agent.activeTurn) {
+        if (check.snapshot.agent.activeTurn) {
           await waitForTask(agent, this.deps.signal);
         }
         const after = await this.timelineAfter(agent);
@@ -628,11 +631,11 @@ export class Bridge {
       return "该问题已回答过；发送新消息即可继续。";
     }
     const agent = api.agents.ref(source.agentId ?? job.agentId!);
-    const snapshot = await refreshLinkedAgent(agent);
-    if (!snapshot || snapshot.agent.archivedAt || snapshot.agent.status === "closed") {
-      throw new UserFacingError("关联的 Paseo 聊天当前不可用。");
+    const check = await inspectLinkedAgent(agent, source.agentId ?? job.agentId!);
+    if (!check.ok) {
+      throw new UserFacingError(check.message);
     }
-    const request = snapshot.agent.pendingPermissions?.find(
+    const request = check.snapshot.agent.pendingPermissions?.find(
       (entry) => entry.id === source.question!.requestId && entry.kind === "question",
     );
     if (!request) {

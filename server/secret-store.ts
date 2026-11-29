@@ -1,12 +1,14 @@
+import { join } from "node:path";
 import { z } from "zod";
 import { atomicWrite, readJson, WriteChain } from "./files.ts";
-import { secretPath } from "./paths.ts";
+import { secretsRoot } from "./paths.ts";
 import { SECRET_KEYS, type FieldSpec } from "../shared/channels.ts";
 import type { ChannelId } from "../shared/model.ts";
 import { UserFacingError } from "../shared/errors.ts";
 
 const secretDocumentSchema = z.record(z.string(), z.string().max(20_000));
 type SecretDocument = z.output<typeof secretDocumentSchema>;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Split user-entered fields into non-secret config entries and secrets. */
 export function splitFields(
@@ -32,25 +34,36 @@ export function splitFields(
 /** One 0600 JSON file per connection holding only that connection's secrets. */
 export class SecretStore {
   private readonly chain = new WriteChain();
+  private readonly dir: string;
+
+  constructor(dir: string = secretsRoot()) {
+    this.dir = dir;
+  }
+
+  private fileFor(id: string): string {
+    if (!UUID_PATTERN.test(id)) throw new Error(`Invalid connection id: ${id}`);
+    return join(this.dir, `${id}.json`);
+  }
 
   read(id: string): Promise<SecretDocument | undefined> {
-    return readJson(secretPath(id), secretDocumentSchema.parse);
+    return readJson(this.fileFor(id), secretDocumentSchema.parse);
   }
 
   write(id: string, secrets: SecretDocument): Promise<void> {
-    return this.chain.run(() => atomicWrite(secretPath(id), secrets));
+    return this.chain.run(() => atomicWrite(this.fileFor(id), secrets));
   }
 
   merge(id: string, secrets: SecretDocument): Promise<void> {
     return this.chain.run(async () => {
-      const current = (await readJson(secretPath(id), secretDocumentSchema.parse)) ?? {};
-      await atomicWrite(secretPath(id), { ...current, ...secrets });
+      const file = this.fileFor(id);
+      const current = (await readJson(file, secretDocumentSchema.parse)) ?? {};
+      await atomicWrite(file, { ...current, ...secrets });
     });
   }
 
   async remove(id: string): Promise<void> {
     await this.chain.run(async () => {
-      await atomicWrite(secretPath(id), {}).catch(() => {});
+      await atomicWrite(this.fileFor(id), {}).catch(() => {});
     });
   }
 }

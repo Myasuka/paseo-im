@@ -19,16 +19,26 @@ function AgentTargetEditor({
   onChange,
 }: { target: Extract<Target, { kind: "agent" }> } & Omit<RouteEditorProps, "target"> & { target: Target }) {
   const agentTarget = target.kind === "agent" ? target : null;
+  const knownAgents = choices?.agents ?? [];
+  const missingSelected =
+    Boolean(choices) &&
+    Boolean(agentTarget?.agentId) &&
+    !knownAgents.some((agent) => agent.id === agentTarget!.agentId);
   return (
     <View style={{ gap: 8 }}>
       <SettingsSelect
         label="Paseo 聊天"
         value={agentTarget?.agentId ?? ""}
-        options={(choices?.agents ?? []).map((agent) => ({ value: agent.id, label: agent.title }))}
+        options={knownAgents.map((agent) => ({ value: agent.id, label: agent.title }))}
         onValueChange={(agentId) =>
           onChange({ kind: "agent", agentId, sharedHistory: agentTarget?.sharedHistory ?? false })
         }
       />
+      {missingSelected ? (
+        <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+          当前绑定的聊天（{agentTarget?.agentId}）已不存在或已归档，请重新选择有效的 Paseo 聊天并保存。
+        </Text>
+      ) : null}
       <SettingsSwitch
         label="多会话共享此聊天历史"
         hint="默认一个 IM 会话独占一个聊天；开启后多个 IM 会话写入同一历史。"

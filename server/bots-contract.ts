@@ -125,7 +125,7 @@ export class BotsContractLoader {
     this.log = options.log;
     this.file = options.file ?? paseoImTargetsPath(options.home);
     this.debounceMs = Math.max(500, options.debounceMs ?? DEFAULT_DEBOUNCE_MS);
-    this.pollMs = Math.max(1_000, options.pollMs ?? DEFAULT_POLL_MS);
+    this.pollMs = Math.max(50, options.pollMs ?? DEFAULT_POLL_MS);
     this.watchImpl = options.watchImpl ?? defaultWatchImpl;
   }
 

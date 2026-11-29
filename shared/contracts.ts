@@ -93,8 +93,10 @@ export const saveRpc = defineRpc({
       name: z.string().trim().min(1).max(80).optional(),
       enabled: z.boolean().optional(),
       target: targetSchema.nullable().optional(),
+      groupTarget: targetSchema.nullable().optional(),
       bindings: z.record(z.string().min(1).max(400), targetSchema).optional(),
       policy: policySchema.optional(),
+      secrets: z.record(z.string(), z.string().max(20_000)).optional(),
     })
     .strict(),
   output: z.object({ connection: connectionSchema }).strict(),
