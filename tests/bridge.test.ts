@@ -825,3 +825,117 @@ test("deliver：秒回 ⏳ 表情，成功时移除 ⏳ 并添加 ✅；失败�
   await rm(root, { recursive: true, force: true });
   deferred.stop();
 });
+
+test("同群多连接共享队列不互相队头阻塞", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-multi-"));
+  const sharedQueue = new AgentQueue();
+  const deferred = new DeferredRegistry({ sweep: async () => false, intervalMs: 60_000 });
+  const slowGate = Promise.withResolvers<void>();
+  let slowStarted = false;
+  let fastFinished = false;
+
+  const connIdA = "00000000-0000-4000-8000-000000000011";
+  const connIdB = "00000000-0000-4000-8000-000000000012";
+  const sentA: (OutboundText & { messageId?: string })[] = [];
+  const sentB: (OutboundText & { messageId?: string })[] = [];
+
+  const makeScopedApi = (agentId: string, isSlow: boolean) =>
+    ({
+      agents: {
+        ref: () => ({
+          id: agentId,
+          async refresh() {
+            return {
+              agent: { id: agentId, status: "idle", archivedAt: null, activeTurn: false, workspaceId: "ws-1", cwd: "/tmp", pendingPermissions: null },
+            };
+          },
+          async send() {},
+          async waitForFinish() {
+            if (isSlow) {
+              slowStarted = true;
+              await slowGate.promise;
+              return { status: "idle", final: null, error: null, lastMessage: "慢任务完成" };
+            }
+            fastFinished = true;
+            return { status: "idle", final: null, error: null, lastMessage: "快任务完成" };
+          },
+          async respondToPermission() {},
+          timeline: { refetch: async () => ({ epoch: "e1", entries: [], error: null }) },
+        }),
+      },
+    }) as unknown as PaseoApi;
+
+  const buildBridge = async (connId: string, agentId: string, sent: (OutboundText & { messageId?: string })[], isSlow: boolean) => {
+    const dir = join(root, connId);
+    await mkdir(dir, { recursive: true });
+    const state = new StateStore(connId, dir);
+    await state.load();
+    const cfg = connectionSchema.parse({
+      id: connId,
+      channel: "telegram",
+      name: connId,
+      enabled: true,
+      target: null,
+      policy: { ...emptyPolicy(), groupUsers: "everyone", groupAdmission: "everyone", invocation: "mentions" },
+      bindings: { "group:oc_shared": { kind: "agent", agentId, sharedHistory: false } },
+      revision: 0,
+      username: `bot_${agentId.replace(/[^A-Za-z0-9_]/g, "_")}`,
+      botUserId: connId,
+    }) as Connection;
+    const deps: BridgeDeps = {
+      connectionId: connId,
+      config: () => cfg,
+      adapter: () => makeAdapter(sent),
+      state,
+      queue: sharedQueue,
+      daemon: async () => makeScopedApi(agentId, isSlow),
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track: (id) => deferred.track(id), resolve: (id) => deferred.resolve(id) },
+      signal: new AbortController().signal,
+      log: () => {},
+    };
+    return new Bridge(deps, new Router(deps.daemon));
+  };
+
+  const bridgeA = await buildBridge(connIdA, "agent-slow", sentA, true);
+  const bridgeB = await buildBridge(connIdB, "agent-fast", sentB, false);
+
+  await bridgeA.handle({
+    channel: "telegram",
+    connectionId: connIdA,
+    kind: "group",
+    chatId: "oc_shared",
+    senderId: "u1",
+    messageId: "m-slow",
+    timestamp: Date.now(),
+    text: "长任务",
+    trigger: { mention: true, replyToBot: false, command: false },
+  });
+  await bridgeB.handle({
+    channel: "telegram",
+    connectionId: connIdB,
+    kind: "group",
+    chatId: "oc_shared",
+    senderId: "u1",
+    messageId: "m-fast",
+    timestamp: Date.now(),
+    text: "快任务",
+    trigger: { mention: true, replyToBot: false, command: false },
+  });
+
+  // 慢连接尚在等待时，快连接必须在同一共享群下直接完成，不被队头阻塞
+  const deadline = Date.now() + 2000;
+  while ((!slowStarted || !fastFinished || sentB.length === 0) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(slowStarted, true);
+  assert.equal(fastFinished, true);
+  assert.ok(sentB.some((out) => out.text === "快任务完成"));
+
+  slowGate.resolve();
+  await sharedQueue.idle();
+  assert.ok(sentA.some((out) => out.text === "慢任务完成"));
+
+  await rm(root, { recursive: true, force: true });
+  deferred.stop();
+});

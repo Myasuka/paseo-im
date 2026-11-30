@@ -325,7 +325,7 @@ export class Bridge {
         });
         this.deps.queue
           .run(
-            `conversation:${keyOf(message)}`,
+            `conversation:${this.deps.connectionId}:${keyOf(message)}`,
             () => this.deliver(message.messageId),
             this.deps.signal,
           )
@@ -364,7 +364,7 @@ export class Bridge {
     });
     this.deps.queue
       .run(
-        `conversation:${keyOf(message)}`,
+        `conversation:${this.deps.connectionId}:${keyOf(message)}`,
         () => this.deliver(message.messageId),
         this.deps.signal,
       )
@@ -557,7 +557,7 @@ export class Bridge {
       this.deps.state.updateJob(jobId, { agentId: null, routeKey: null });
     }
     await this.deps.queue.run(
-      `conversation:${job.conversationKey}`,
+      `conversation:${this.deps.connectionId}:${job.conversationKey}`,
       () => this.deliver(jobId),
       this.deps.signal,
     );
