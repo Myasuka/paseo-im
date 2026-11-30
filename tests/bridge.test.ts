@@ -939,3 +939,153 @@ test("同群多连接共享队列不互相队头阻塞", async () => {
   await rm(root, { recursive: true, force: true });
   deferred.stop();
 });
+
+test("rerunQueued：同步占住会话队头，等待 adapter 就绪后再派发 ⏳ 与流式卡片，启动失败时保留孤儿状态", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-rerun-"));
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  const queue = new AgentQueue();
+  const deferred = new DeferredRegistry({ sweep: async () => false, intervalMs: 60_000 });
+  const events: string[] = [];
+  let adapterReady = false;
+
+  const gatedAdapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "stream",
+      markdown: "native",
+      uploadImage: true,
+      uploadFile: true,
+      reactions: true,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: false,
+    },
+    async start() {},
+    async stop() {},
+    async sendText(outbound) {
+      events.push(`sendText:${outbound.text}`);
+      return { messageId: `out-${events.length}` };
+    },
+    async addReaction(messageId, _chatId, emoji) {
+      if (!adapterReady) throw new Error("飞书适配器尚未启动。");
+      events.push(`add:${messageId}:${emoji}`);
+    },
+    async removeReaction(messageId, _chatId, emoji) {
+      if (!adapterReady) return;
+      events.push(`remove:${messageId}:${emoji}`);
+    },
+    async streamStart() {
+      if (!adapterReady) {
+        events.push("streamStart:not-ready");
+        return { streamId: "" };
+      }
+      events.push(`streamStart`);
+      return { streamId: `stream-${events.length}` };
+    },
+    async streamFinish(_streamId, text) {
+      events.push(`streamFinish:${text}`);
+      return { messageId: `card-${events.length}` };
+    },
+  };
+
+  const timelineByPrompt = new Map<string, string>();
+  const handle = {
+    id: AGENT_ID,
+    async refresh() {
+      return {
+        agent: {
+          id: AGENT_ID,
+          status: "idle",
+          archivedAt: null,
+          activeTurn: false,
+          workspaceId: "ws-1",
+          cwd: "/tmp",
+          pendingPermissions: null,
+        },
+      };
+    },
+    async send() {},
+    waitForFinish: async () => ({ status: "idle", final: null, error: null, lastMessage: "恢复回答" }),
+    async respondToPermission() {},
+    timeline: {
+      refetch: async () => ({
+        epoch: "e1",
+        entries: [
+          { seqEnd: 10, item: { type: "user_message", messageId: "m-orphan" } },
+          { seqEnd: 20, item: { type: "user_message", messageId: "m-new" } },
+        ],
+        error: null,
+      }),
+    },
+  };
+  void timelineByPrompt;
+
+  const deps: BridgeDeps = {
+    connectionId: CONNECTION_ID,
+    config: () => connection({ kind: "agent", agentId: AGENT_ID, sharedHistory: false }),
+    adapter: () => gatedAdapter,
+    state,
+    queue,
+    daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+    settings: async () => imSettings.schema.parse({}),
+    deferred: { track: (id) => deferred.track(id), resolve: (id) => deferred.resolve(id) },
+    signal: new AbortController().signal,
+    log: (level, message) => events.push(`log:${level}:${message}`),
+  };
+  const bridge = new Bridge(deps, new Router(deps.daemon));
+
+  state.ensureJob("m-orphan", {
+    messageId: "m-orphan",
+    conversationKey: "dm:100",
+    chatId: "100",
+    senderId: "user-1",
+    createdAt: Date.now() - 1_000,
+    dispatch: "sent",
+    agentId: AGENT_ID,
+    routeKey: `agent:${AGENT_ID}`,
+  });
+
+  const readyGate = Promise.withResolvers<void>();
+  const rerunPromise = bridge.rerunQueued("m-orphan", readyGate.promise);
+  await bridge.handle(dmMessage({ messageId: "m-new", text: "后到新消息" }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(events.length, 0, "adapter 未就绪前，恢复任务不得抢先调用反应/发卡，且必须压住后续新消息");
+
+  adapterReady = true;
+  readyGate.resolve();
+  await rerunPromise;
+  await queue.idle();
+
+  assert.equal(events[0], "add:m-orphan:⏳");
+  const newAddIndex = events.indexOf("add:m-new:⏳");
+  const orphanDoneIndex = events.indexOf("add:m-orphan:✅");
+  assert.ok(orphanDoneIndex > 0 && newAddIndex > orphanDoneIndex, `events=${JSON.stringify(events)}`);
+  assert.equal(state.job("m-orphan")?.delivery, "done");
+  assert.equal(state.job("m-new")?.delivery, "done");
+
+  // waitUntilReady reject 时退出恢复且不标 failure
+  events.length = 0;
+  adapterReady = false;
+  state.ensureJob("m-fail-ready", {
+    messageId: "m-fail-ready",
+    conversationKey: "dm:100",
+    chatId: "100",
+    senderId: "user-1",
+    createdAt: Date.now(),
+    dispatch: "sent",
+    agentId: AGENT_ID,
+    routeKey: `agent:${AGENT_ID}`,
+  });
+  const failGate = Promise.withResolvers<void>();
+  const failPromise = bridge.rerunQueued("m-fail-ready", failGate.promise);
+  failGate.reject(new Error("connect failed"));
+  await failPromise;
+  await queue.idle();
+  assert.equal(events.length, 0);
+  assert.equal(state.job("m-fail-ready")?.failure, null);
+  assert.equal(state.job("m-fail-ready")?.delivery, null);
+
+  await rm(root, { recursive: true, force: true });
+  deferred.stop();
+});

@@ -46,6 +46,7 @@ import {
   buildAnswerCard,
   buildProgressCard,
   CARD_MAX_BYTES as FORMAT_CARD_MAX_BYTES,
+  looksLikeFeishuMarkdown,
   sanitizeFeishuPlainText,
 } from "./card-format.ts";
 
@@ -69,6 +70,7 @@ const adapterStateSchema = z
     version: z.literal(1),
     seen: z.array(z.string().min(1).max(128)).max(SEEN_CAP).default([]),
     own: z.array(z.string().min(1).max(128)).max(SEEN_CAP).default([]),
+    reactions: z.record(z.string().min(1).max(160), z.string().min(1).max(128)).default({}),
   })
   .strict();
 
@@ -135,6 +137,18 @@ export interface LarkClientLike {
           data: { reaction_type: { emoji_type: string } };
           path: { message_id: string };
         }): Promise<LarkEnvelope<{ reaction_id?: string }>>;
+        list?(payload: {
+          params?: { reaction_type?: string; page_size?: number };
+          path: { message_id: string };
+        }): Promise<
+          LarkEnvelope<{
+            items?: Array<{
+              reaction_id?: string;
+              operator?: { operator_id?: string; operator_type?: string };
+              reaction_type?: { emoji_type?: string };
+            }>;
+          }>
+        >;
         delete?(payload: {
           path: { message_id: string; reaction_id: string };
         }): Promise<LarkEnvelope<unknown>>;
@@ -638,39 +652,19 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   async sendText(outbound: OutboundText): Promise<SendResult> {
-    const text = sanitizeFeishuPlainText(outbound.text).trim();
-    if (!text) return {};
-    const client = this.#requireClient();
-    const chunks = splitChunks(text, this.capabilities.maxChunkChars);
+    const raw = outbound.text.trim();
+    if (!raw) return {};
+    this.#requireClient();
+    const chunks = splitChunks(raw, this.capabilities.maxChunkChars);
     let messageId: string | undefined;
     for (const chunk of chunks) {
-      const content = JSON.stringify({ text: chunk });
-      const receipt = outbound.replyToId
-        ? await client.im.v1.message
-            .reply({
-              path: { message_id: outbound.replyToId },
-              data: {
-                msg_type: "text",
-                content,
-                ...(outbound.threadId ? { reply_in_thread: true } : {}),
-              },
-            })
-            .catch((error: unknown) => {
-              throw feishuError("回复消息", error);
-            })
-        : await client.im.v1.message
-            .create({
-              params: { receive_id_type: receiveIdType(outbound.chatId) },
-              data: { receive_id: outbound.chatId, msg_type: "text", content },
-            })
-            .catch((error: unknown) => {
-              throw feishuError("发送消息", error);
-            });
-      const id = unwrap(outbound.replyToId ? "回复消息" : "发送消息", receipt).data?.message_id;
-      if (id) {
-        messageId = id;
-        this.#rememberOwn(id);
-      }
+      const id = await this.#deliverChunkAsCardOrText({
+        chatId: outbound.chatId,
+        threadId: outbound.threadId,
+        replyToId: outbound.replyToId,
+        text: chunk,
+      });
+      if (id) messageId = id;
     }
     await this.#flushState();
     return { messageId };
@@ -821,7 +815,19 @@ export class FeishuAdapter implements ChannelAdapter {
         }
       }
       if (!rawContent) return { messageId: record.messageId };
-      return this.sendText({ chatId: record.chatId, threadId: record.threadId, text: rawContent });
+      const fallbackChunks = splitChunks(rawContent, this.capabilities.maxChunkChars);
+      let messageId: string | undefined;
+      for (const [index, chunk] of fallbackChunks.entries()) {
+        const id = await this.#deliverChunkAsCardOrText({
+          chatId: record.chatId,
+          threadId: record.threadId,
+          text: chunk,
+          ...(index === 0 ? { progress: record.lastProgress } : {}),
+        });
+        if (id) messageId = id;
+      }
+      await this.#flushState();
+      return { messageId };
     });
     record.chain = run.then(
       () => undefined,
@@ -852,6 +858,8 @@ export class FeishuAdapter implements ChannelAdapter {
   async addReaction(messageId: string, _chatId: string, emoji: string): Promise<void> {
     const client = this.#requireClient();
     const emojiType = emojiTypeOf(emoji);
+    const key = `${messageId}:${emojiType}`;
+    if (this.#reactions.has(key)) return;
     const response = unwrap(
       "添加表情回复",
       await client.im.v1.messageReaction
@@ -865,13 +873,13 @@ export class FeishuAdapter implements ChannelAdapter {
     );
     const reactionId = nonEmpty(response.data?.reaction_id);
     if (reactionId) {
-      const key = `${messageId}:${emojiType}`;
       this.#reactions.delete(key);
       if (this.#reactions.size >= REACTIONS_CAP) {
         const oldest = this.#reactions.keys().next().value;
         if (oldest !== undefined) this.#reactions.delete(oldest);
       }
       this.#reactions.set(key, reactionId);
+      await this.#flushState();
     }
   }
 
@@ -885,16 +893,44 @@ export class FeishuAdapter implements ChannelAdapter {
       return;
     }
     const key = `${messageId}:${emojiType}`;
-    const reactionId = this.#reactions.get(key);
-    if (!reactionId) return;
-    this.#reactions.delete(key);
     const deleter = client.im.v1.messageReaction.delete;
-    if (!deleter) return;
+    const reactionId = this.#reactions.get(key);
+    if (reactionId) {
+      this.#reactions.delete(key);
+      await this.#flushState().catch(() => {});
+      if (!deleter) return;
+      try {
+        unwrap(
+          "移除表情回复",
+          await deleter({ path: { message_id: messageId, reaction_id: reactionId } }),
+        );
+      } catch (error) {
+        this.#ctx.log("warn", `飞书移除表情回复失败（已忽略）：${descriptionOf(error)}`);
+      }
+      return;
+    }
+    const lister = client.im.v1.messageReaction.list;
+    if (!deleter || !lister) return;
     try {
-      unwrap(
-        "移除表情回复",
-        await deleter({ path: { message_id: messageId, reaction_id: reactionId } }),
+      const listed = unwrap(
+        "查询表情回复",
+        await lister({
+          path: { message_id: messageId },
+          params: { reaction_type: emojiType, page_size: 20 },
+        }),
       );
+      const appId = this.#credentials?.appId;
+      for (const item of listed.data?.items ?? []) {
+        const remoteId = nonEmpty(item.reaction_id);
+        if (!remoteId) continue;
+        if (item.operator?.operator_type !== "app") continue;
+        if (appId && item.operator?.operator_id !== appId) continue;
+        if (item.reaction_type?.emoji_type && item.reaction_type.emoji_type !== emojiType) continue;
+        unwrap(
+          "移除表情回复",
+          await deleter({ path: { message_id: messageId, reaction_id: remoteId } }),
+        );
+      }
     } catch (error) {
       this.#ctx.log("warn", `飞书移除表情回复失败（已忽略）：${descriptionOf(error)}`);
     }
@@ -1175,6 +1211,44 @@ export class FeishuAdapter implements ChannelAdapter {
     return media;
   }
 
+  async #deliverChunkAsCardOrText(params: {
+    chatId: string;
+    threadId?: string;
+    replyToId?: string;
+    text: string;
+    progress?: StreamProgressUpdate | null;
+  }): Promise<string | undefined> {
+    if (looksLikeFeishuMarkdown(params.text)) {
+      const card = buildAnswerCard(params.text, {
+        connectionName: this.#ctx.config.name,
+        progress: params.progress,
+      });
+      const cardJson = JSON.stringify(card);
+      if (Buffer.byteLength(cardJson, "utf8") <= CARD_MAX_BYTES) {
+        try {
+          return await this.#deliver(
+            params.chatId,
+            params.threadId,
+            params.replyToId,
+            "interactive",
+            cardJson,
+          );
+        } catch (error) {
+          this.#ctx.log("warn", `飞书富文本卡片发送失败，降级为纯文本：${descriptionOf(error)}`);
+        }
+      }
+    }
+    const plain = sanitizeFeishuPlainText(params.text).trim();
+    if (!plain) return undefined;
+    return this.#deliver(
+      params.chatId,
+      params.threadId,
+      params.replyToId,
+      "text",
+      JSON.stringify({ text: plain }),
+    );
+  }
+
   async #deliver(
     chatId: string,
     threadId: string | undefined,
@@ -1260,9 +1334,14 @@ export class FeishuAdapter implements ChannelAdapter {
       const state = await readJson(this.#statePath, (value) => adapterStateSchema.parse(value));
       this.#seen = state?.seen ?? [];
       this.#own = state?.own ?? [];
+      this.#reactions.clear();
+      for (const [key, reactionId] of Object.entries(state?.reactions ?? {}).slice(-REACTIONS_CAP)) {
+        this.#reactions.set(key, reactionId);
+      }
     } catch (error) {
       this.#seen = [];
       this.#own = [];
+      this.#reactions.clear();
       this.#ctx.log("warn", `飞书适配器状态文件损坏，已重置去重记录：${descriptionOf(error)}`);
     }
   }
@@ -1270,7 +1349,8 @@ export class FeishuAdapter implements ChannelAdapter {
   async #flushState(): Promise<void> {
     const seen = [...this.#seen];
     const own = [...this.#own];
-    await this.#writeChain.run(() => atomicWrite(this.#statePath, { version: 1, seen, own }));
+    const reactions = Object.fromEntries(this.#reactions);
+    await this.#writeChain.run(() => atomicWrite(this.#statePath, { version: 1, seen, own, reactions }));
   }
 
   #rememberOwn(messageId: string): void {

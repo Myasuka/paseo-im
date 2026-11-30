@@ -405,7 +405,9 @@ export class Bridge {
     const startAdapter = readAdapter();
     const pendingAckReaction =
       startAdapter.capabilities.reactions && startAdapter.addReaction
-        ? startAdapter.addReaction(job.messageId, job.chatId, "⏳").catch(() => {})
+        ? startAdapter.addReaction(job.messageId, job.chatId, "⏳").catch((error) => {
+            this.deps.log("warn", `添加处理中表情失败（已忽略）：${(error as Error).message}`);
+          })
         : null;
     const sink = this.progress(job);
     const observeController = new AbortController();
@@ -545,12 +547,14 @@ export class Bridge {
   }
 
   /** Reload recovery for abort-frozen jobs (conversation-queued, agent-queued,
-   * or dispatched-never-answered): re-run the full deliver pipeline. The
+   * or dispatched-never-answered): claim the head of the conversation queue
+   * synchronously, wait for adapter readiness inside the queued step so
+   * reactions/stream progress work, then run the full deliver pipeline. The
    * findDispatch identity check makes agent dispatch idempotent, so a
    * "sending" job cannot double-send. Unstarted jobs (dispatch null) reset
    * their binding so prepare re-resolves the current routing — the agent
    * never received anything, and archive rotation is prepare's job anyway. */
-  async rerunQueued(jobId: string): Promise<void> {
+  async rerunQueued(jobId: string, waitUntilReady?: Promise<void>): Promise<void> {
     const job = this.deps.state.job(jobId);
     if (!job || job.delivery === "done") return;
     if (job.dispatch === null && !job.questionReply && job.agentId !== null) {
@@ -558,7 +562,23 @@ export class Bridge {
     }
     await this.deps.queue.run(
       `conversation:${this.deps.connectionId}:${job.conversationKey}`,
-      () => this.deliver(jobId),
+      async (queueSignal) => {
+        if (waitUntilReady) {
+          const aborted = Promise.withResolvers<void>();
+          const onAbort = () => aborted.resolve();
+          if (queueSignal.aborted) onAbort();
+          else queueSignal.addEventListener("abort", onAbort, { once: true });
+          try {
+            await Promise.race([waitUntilReady, aborted.promise]);
+          } catch {
+            return;
+          } finally {
+            queueSignal.removeEventListener("abort", onAbort);
+          }
+        }
+        if (queueSignal.aborted || this.deps.signal.aborted) return;
+        await this.deliver(jobId);
+      },
       this.deps.signal,
     );
   }

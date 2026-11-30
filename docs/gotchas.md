@@ -143,7 +143,7 @@ net.setDefaultAutoSelectFamily(false);
 
 **根因**：`deliver` 的在途等待是纯内存态，只有超时（DeferredTimeoutError）后才 `deadlineAt`+`deferred.track`；重载 abort（`signal.aborted`）时 catch **提前 return 不标 failure**，且内存队列（会话级 + agent 级 `agent:${id}` 串行链）整体蒸发——job 冻结在 `delivery:null && failure:null`，dispatch 三形态皆可能：`null`（队列中未起跑，实证 TG `/status` 15:39Z 排在 peer agent 长任务后、`test 3` 23:24Z）、`sending`（打断在标记间隙）、`sent`（已派发未答复，实证 weixin `test 3`）。`sweepDeferred` 只遍历 deferred registry，启动路径无任何孤儿扫描。
 
-**修复**（初版落地，后经 TG test 3 实证扩为统一重放）：`StateStore.resumableJobs()` 选出全部冻结态（`!delivery && !failure && !question`，dispatch 三形态通吃；**每会话只取最新一条**，平局按插入序；`question` 非空 = 等用户回复，排除）；`manager.activate` 在 `adapter.start()` **之前**逐条 `bridge.rerunQueued` 重放完整 deliver 管道——`findDispatch` 按 message_id 幂等去重（`sending` 不会重复派发），`dispatch:null` 且非问题回复的 job 重置 agentId 交 prepare 按当前绑定重解析（归档轮换本就是 prepare 的职责）。
+**修复**（初版落地，后经 TG test 3 与飞书恢复表情时序实证扩为统一重放）：`StateStore.resumableJobs()` 选出全部冻结态（`!delivery && !failure && !question`，dispatch 三形态通吃；**每会话只取最新一条**，平局按插入序；`question` 非空 = 等用户回复，排除）；`manager.activate` 在 `adapter.start()` **之前**同步调用 `bridge.rerunQueued(job.messageId, readyGate.promise)` 锁定会话队列队头（防新消息插队），队列任务内部等待 `adapter.start()` 完成初始化后再进入 `deliver`（确保 `⏳` 表情与 Card 2.0 进度流在恢复时正常触发），然后通过 `findDispatch` 按 `message_id` 幂等去重（`sending` 不会重复派发），`dispatch:null` 且非问题回复的 job 重置 agentId 交 prepare 按当前绑定重解析（归档轮换本就是 prepare 的职责）。
 
 **验证**：重载后日志 `恢复 1 条中断的在途回复。`（weixin/qq 各一）→ 补发走完 `sendmessage ok`（bytes=274，恰好 1 次 HTTP）→ 用户截图确认微信侧恰好显示 1 遍。1 发 = 1 显，出站链路干净；历史「三连显示」若再现即为 iLink 平台显示层。
 

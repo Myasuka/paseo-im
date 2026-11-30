@@ -981,3 +981,84 @@ test("状态文件：own 消息 id 持久化，供重启后 replyToBot 判定", 
   assert.match(state.own[0] ?? "", /^om_out_/);
   assert.equal(harness.adapter.isOwnMessage!(state.own[0] ?? ""), true);
 });
+
+test("表情持久化：跨重载 addReaction 幂等跳过，removeReaction 优先删缓存、缺失时经 list 兜底清理", async () => {
+  const harness1 = await createHarness();
+  await harness1.adapter.start();
+  await harness1.adapter.addReaction!("om_r1", "oc_group1", "⏳");
+  assert.deepEqual(harness1.lark.reactions, [{ message_id: "om_r1", emoji_type: "Typing" }]);
+  await harness1.adapter.stop();
+
+  const persisted = JSON.parse(await readFile(statePath(harness1.dataDir), "utf8")) as {
+    reactions?: Record<string, string>;
+  };
+  assert.equal(persisted.reactions?.["om_r1:Typing"], "re_1");
+
+  const harness2 = await createHarness({ dataDir: harness1.dataDir });
+  await harness2.adapter.start();
+  // 同一条消息同一表情跨重启幂等跳过
+  await harness2.adapter.addReaction!("om_r1", "oc_group1", "⏳");
+  assert.equal(harness2.lark.reactions.length, 0);
+
+  // removeReaction 使用持久化的 reaction_id 删除并清空落盘
+  await harness2.adapter.removeReaction!("om_r1", "oc_group1", "⏳");
+  assert.deepEqual(harness2.lark.reactionDeletes, [{ message_id: "om_r1", reaction_id: "re_1" }]);
+  const afterDelete = JSON.parse(await readFile(statePath(harness1.dataDir), "utf8")) as {
+    reactions?: Record<string, string>;
+  };
+  assert.equal(afterDelete.reactions?.["om_r1:Typing"], undefined);
+
+  // 本地无缓存时通过 messageReaction.list 仅删除本应用贴上的目标表情
+  harness2.lark.im.v1.messageReaction.list = async () => ({
+    code: 0,
+    data: {
+      items: [
+        {
+          reaction_id: "re_remote_app",
+          operator: { operator_id: CONNECTION.appId, operator_type: "app" },
+          reaction_type: { emoji_type: "Typing" },
+        },
+        {
+          reaction_id: "re_other_app",
+          operator: { operator_id: "cli_other", operator_type: "app" },
+          reaction_type: { emoji_type: "Typing" },
+        },
+        {
+          reaction_id: "re_user",
+          operator: { operator_id: "ou_bob", operator_type: "user" },
+          reaction_type: { emoji_type: "Typing" },
+        },
+      ],
+    },
+  });
+  await harness2.adapter.removeReaction!("om_r2", "oc_group1", "⏳");
+  assert.deepEqual(harness2.lark.reactionDeletes, [
+    { message_id: "om_r1", reaction_id: "re_1" },
+    { message_id: "om_r2", reaction_id: "re_remote_app" },
+  ]);
+  await harness2.adapter.stop();
+});
+
+test("流式进度：cardkit 创建失败但终稿含 Markdown 时，改走直发 interactive Card 2.0 避免裸文本", async () => {
+  const harness = await createHarness();
+  await harness.adapter.start();
+  harness.lark.cardError = new Error("cardkit unavailable");
+  const { streamId } = await harness.adapter.streamStart!("oc_group1");
+  const mdAnswer = [
+    "**可以。** 已完成预检：",
+    "",
+    "### 1. 结果汇总",
+    "- 状态正常（**`version == 8`**）",
+    "  - 无异常日志",
+  ].join("\n");
+  const result = await harness.adapter.streamFinish!(streamId, mdAnswer);
+  assert.equal(harness.lark.creates.length, 1);
+  assert.equal(harness.lark.creates[0]?.msg_type, "interactive");
+  const card = JSON.parse(harness.lark.creates[0]?.content ?? "{}") as Record<string, unknown>;
+  assert.equal(card.schema, "2.0");
+  const md = cardContent(card);
+  assert.match(md, /1\. 结果汇总/);
+  assert.match(md, /\*\*version == 8\*\*/);
+  assert.ok(result.messageId);
+  await harness.adapter.stop();
+});

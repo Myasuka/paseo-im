@@ -169,18 +169,37 @@ export class StateStore {
 
   /** Frozen by a reload abort: delivered-never (dispatch null or "sending",
    * killed in the conversation/agent queue or before the sent mark) and
-   * dispatched-never-answered (dispatch "sent"). Newest per conversation —
-   * older ones are superseded by the conversation's later answer. Jobs with a
-   * pending question are excluded: they await user input, not delivery. */
+   * dispatched-never-answered (dispatch "sent"). Per conversation, keep the
+   * latest active ("sent"/"sending") job plus any newer unstarted queued
+   * ("null") job so follow-up messages don't eclipse an in-flight turn. Jobs
+   * with a pending question are excluded: they await user input, not delivery. */
   resumableJobs(): Job[] {
-    const picked = new Map<string, Job>();
+    const activeByConv = new Map<string, Job>();
+    const queuedByConv = new Map<string, Job>();
     for (const job of Object.values(this.state.jobs)) {
       if (job.delivery !== null || job.failure !== null || job.question !== null) continue;
-      const current = picked.get(job.conversationKey);
-      // <= : same-millisecond ties break by insertion (arrival) order.
-      if (!current || current.createdAt <= job.createdAt) picked.set(job.conversationKey, job);
+      if (job.dispatch === null) {
+        const current = queuedByConv.get(job.conversationKey);
+        if (!current || current.createdAt <= job.createdAt) queuedByConv.set(job.conversationKey, job);
+      } else {
+        const current = activeByConv.get(job.conversationKey);
+        // <= : same-millisecond ties break by insertion (arrival) order.
+        if (!current || current.createdAt <= job.createdAt) activeByConv.set(job.conversationKey, job);
+      }
     }
-    return [...picked.values()];
+    const result: Job[] = [];
+    const keys = new Set([...activeByConv.keys(), ...queuedByConv.keys()]);
+    for (const key of keys) {
+      const active = activeByConv.get(key);
+      const queued = queuedByConv.get(key);
+      if (active) {
+        result.push(active);
+        if (queued && queued.createdAt > active.createdAt) result.push(queued);
+      } else if (queued) {
+        result.push(queued);
+      }
+    }
+    return result.sort((a, b) => a.createdAt - b.createdAt);
   }
 
   ensureJob(id: string, seed: Pick<Job, "messageId" | "conversationKey" | "chatId" | "senderId" | "createdAt"> & Partial<Job>): Job {

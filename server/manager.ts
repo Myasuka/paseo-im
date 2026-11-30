@@ -608,14 +608,18 @@ export class Manager {
     adapter = definition.create(context);
     const entry: ActiveConnection = { adapter, bridge, state, startTask: Promise.resolve() };
     this.active.set(connection.id, entry);
-    this.resumeOrphanJobs(connection, entry);
+    const readyGate = Promise.withResolvers<void>();
+    readyGate.promise.catch(() => {});
+    this.resumeOrphanJobs(connection, entry, readyGate.promise);
     entry.startTask = adapter
       .start()
       .then(() => {
         this.ready.add(connection.id);
         this.errors.delete(connection.id);
+        readyGate.resolve();
       })
       .catch((error) => {
+        readyGate.reject(error);
         this.errors.set(connection.id, (error as Error).message);
         this.ready.delete(connection.id);
         console.error(`[paseo-im ${connection.channel}/${connection.name}] 启动失败：${(error as Error).message}`);
@@ -624,15 +628,20 @@ export class Manager {
 
   /** A plugin reload kills in-flight reply waiters AND queued pipeline steps
    * (deliver's catch skips failure-marking on abort), freezing jobs at
-   * delivery=null with dispatch null/sending/sent. Resumed here, newest per
-   * conversation, via the full deliver pipeline. Runs before adapter.start,
-   * so no new-message waiter can overlap yet. */
-  private resumeOrphanJobs(connection: Connection, entry: ActiveConnection): void {
+   * delivery=null with dispatch null/sending/sent. Enqueued before
+   * adapter.start so recovered jobs hold the head of the conversation queue,
+   * while awaiting waitUntilReady inside deliver ensures the adapter client is
+   * initialized before adding reactions or starting progress streams. */
+  private resumeOrphanJobs(
+    connection: Connection,
+    entry: ActiveConnection,
+    waitUntilReady: Promise<void>,
+  ): void {
     const orphans = entry.state.resumableJobs();
     if (!orphans.length) return;
     console.log(`[paseo-im ${connection.channel}/${connection.name}] 恢复 ${orphans.length} 条中断的在途回复。`);
     for (const job of orphans) {
-      void entry.bridge.rerunQueued(job.messageId).catch((error) => {
+      void entry.bridge.rerunQueued(job.messageId, waitUntilReady).catch((error) => {
         console.error(`[paseo-im ${connection.channel}/${connection.name}] 恢复失败（${job.messageId}）：${(error as Error).message}`);
       });
     }

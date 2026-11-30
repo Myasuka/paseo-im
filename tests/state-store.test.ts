@@ -89,9 +89,14 @@ test("resumableJobs 取每会话最新冻结 job，排除已送达/已失败/待
     store.updateJob("j-new", { dispatch: "sent", createdAt: 7 });
     mk("j-c", "dm:c", 8);
     store.updateJob("j-c", { dispatch: "sent", createdAt: 8 });
+    // 同会话既有在途长任务（sent），又有后到未派发追问（null）时，两者按时间顺序一并恢复
+    mk("j-d-active", "dm:d", 9);
+    store.updateJob("j-d-active", { dispatch: "sent", createdAt: 9 });
+    mk("j-d-followup", "dm:d", 10);
+    store.updateJob("j-d-followup", { createdAt: 10 });
 
-    const ids = store.resumableJobs().map((job) => job.messageId).sort();
-    assert.deepEqual(ids, ["j-c", "j-new", "j-sending"]);
+    const ids = store.resumableJobs().map((job) => job.messageId);
+    assert.deepEqual(ids, ["j-sending", "j-new", "j-c", "j-d-active", "j-d-followup"]);
   });
 });
 

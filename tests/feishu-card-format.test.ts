@@ -6,6 +6,7 @@ import {
   buildProgressCard,
   CARD_MAX_BYTES,
   extractCardMarkdown,
+  looksLikeFeishuMarkdown,
   resolveCardTitle,
   sanitizeFeishuPlainText,
 } from "../server/channels/feishu/card-format.ts";
@@ -184,4 +185,51 @@ test("sanitizeFeishuPlainText：纯文本原样保留，含内部标记或 file:
   assert.equal(sanitizeFeishuPlainText("普通文本 **加粗** https://example.com"), "普通文本 **加粗** https://example.com");
   const cleaned = sanitizeFeishuPlainText('::task{key="T-1"}\n查看 [a.ts](file:///workspace/a.ts#L3)');
   assert.equal(cleaned, "查看 `a.ts`（L3）");
+});
+
+test("buildAnswerCard：加粗内嵌反引号不断裂、清除分区边缘 ---、2 空格嵌套列表转 4 空格", () => {
+  const raw = [
+    "前言说明。",
+    "",
+    "---",
+    "",
+    "### 1. **五步灰度期（`v4 → v8`）**",
+    "- 第一级项目：",
+    "  - 第二级配置（**`23:55` 窗口前预检**）",
+    "    - 第三级细节",
+    "",
+    "---",
+    "",
+    "### 2. 收尾",
+    "---",
+    "一切就绪。",
+    "---",
+  ].join("\n");
+
+  const card = buildAnswerCard(raw, { connectionName: "飞书 · 老板需求" });
+  const md = extractCardMarkdown(card);
+  assert.match(md, /\*\*23:55 窗口前预检\*\*/);
+  assert.ok(!md.includes("**`"));
+  assert.match(md, /\n {4}- 第二级配置/);
+  assert.match(md, /\n {8}- 第三级细节/);
+  const body = card.body as { elements: Array<{ columns: Array<{ elements: Array<{ content: string }> }> }> };
+  for (const col of body.elements) {
+    for (const el of col.columns[0]!.elements) {
+      assert.ok(!/^\s*---\s*$/m.test(el.content), `不应残留孤立分隔线：${el.content}`);
+    }
+  }
+  assert.ok(!md.includes("五步灰度期（`v4"), `标题内反引号也应清理：${md}`);
+});
+
+test("looksLikeFeishuMarkdown：准确区分 Markdown 与普通纯文本长串", () => {
+  assert.equal(looksLikeFeishuMarkdown("### 标题\n正文"), true);
+  assert.equal(looksLikeFeishuMarkdown("**加粗** 正文"), true);
+  assert.equal(looksLikeFeishuMarkdown("- 项一\n- 项二"), true);
+  assert.equal(looksLikeFeishuMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"), true);
+  assert.equal(looksLikeFeishuMarkdown("```ts\nconst a = 1;\n```"), true);
+  assert.equal(looksLikeFeishuMarkdown("[文档](https://example.com)"), true);
+
+  assert.equal(looksLikeFeishuMarkdown("最终答案"), false);
+  assert.equal(looksLikeFeishuMarkdown("a".repeat(9000)), false);
+  assert.equal(looksLikeFeishuMarkdown("字".repeat(6000)), false);
 });

@@ -24,7 +24,6 @@ const HEADING_TOP_RE = /^ {0,3}(#{1,3})\s+(.+?)\s*#*$/;
 const HEADING_SUB_RE = /^ {0,3}#{4,6}\s+(.+?)\s*#*$/;
 const TASK_DIRECTIVE_RE = /::task\{([^}\n]*)\}/g;
 const TASK_KEY_RE = /key\s*=\s*(?:"([^"\s}]+)"|'([^'\s}]+)'|([^\s}]+))/i;
-const BOLD_CODE_RE = /\*\*`([^`\n]+?)`\*\*/g;
 const INLINE_CODE_SPLIT_RE = /(`[^`\n]+`)/g;
 const HTTP_URL_SPLIT_RE = /(https?:\/\/[^\s)>\]"'`]+)/g;
 const FILE_LINK_LINE_RE = /\[([^\]]+)\]\(file:\/\/[^\s)]+?#L(\d+)(?:[-–](?:L)?(\d+))?\)/g;
@@ -32,6 +31,29 @@ const FILE_LINK_RE = /\[([^\]]+)\]\(file:\/\/[^\s)]+\)/g;
 const CONV_LINK_RE = /\[([^\]]+)\]\(conversation:\/\/[^\s)]+\)/g;
 const BARE_FILE_RE = /file:\/\/\/([^\s)>\]"'`，。；：、]+?)(?:#L(\d+)(?:[-–](?:L)?(\d+))?)?(?=[\s)>\]"'`，。；：、]|$)/g;
 const COMMIT_SHA_RE = /(?<![/:._-])\b([0-9a-f]{40})\b(?![/:._-])/g;
+const INDENTED_LIST_LINE_RE = /^( +)((?:[-*+]|\d+\.)\s+.*)$/;
+const STANDALONE_HR_RE = /^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
+
+const MD_HEADING_RE = /^ {0,3}#{1,6}\s+\S/m;
+const MD_FENCE_RE = /^ {0,3}(?:`{3,}|~{3,})/m;
+const MD_TABLE_RE = /^\|.+\|\s*\n\|[\s:|-]+\|/m;
+const MD_BOLD_RE = /\*\*[^*\n]+\*\*/;
+const MD_LINK_OR_TASK_RE = /::task\{|\[[^\]]+\]\((?:https?|file|conversation):\/\//;
+const MD_MULTILINE_LIST_RE = /(?:^|\n) {0,3}(?:[-*+]|\d+\.)\s+\S[^\n]*\n {0,3}(?:[-*+]|\d+\.)\s+\S/;
+
+/** Detect whether outbound text contains rich Markdown better rendered in Card 2.0. */
+export function looksLikeFeishuMarkdown(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    MD_HEADING_RE.test(trimmed) ||
+    MD_FENCE_RE.test(trimmed) ||
+    MD_TABLE_RE.test(trimmed) ||
+    MD_BOLD_RE.test(trimmed) ||
+    MD_LINK_OR_TASK_RE.test(trimmed) ||
+    MD_MULTILINE_LIST_RE.test(trimmed)
+  );
+}
 
 const CARD_STYLE = {
   color: {
@@ -139,6 +161,28 @@ function rewriteNonCodeText(text: string, shortenSha: boolean): string {
     .join("");
 }
 
+function normalizeNestedListIndent(segment: string): string {
+  const lines = segment.split("\n");
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    const match = INDENTED_LIST_LINE_RE.exec(line);
+    if (!match) continue;
+    const indentLen = match[1]!.length;
+    if (indentLen > 0 && indentLen < minIndent) {
+      minIndent = indentLen;
+    }
+  }
+  if (minIndent !== 2) return segment;
+  return lines
+    .map((line) => {
+      const match = INDENTED_LIST_LINE_RE.exec(line);
+      if (!match) return line;
+      const spaces = match[1]!.length;
+      return spaces % 2 === 0 ? `${" ".repeat(spaces * 2)}${match[2]}` : line;
+    })
+    .join("\n");
+}
+
 function cleanProseSegment(
   segment: string,
   taskKeys: string[],
@@ -152,7 +196,10 @@ function cleanProseSegment(
   });
 
   if (options.normalizeBoldCode) {
-    text = text.replace(BOLD_CODE_RE, "**$1**");
+    text = text.replace(/\*\*([^*\n]+?)\*\*/g, (full, inner: string) =>
+      inner.includes("`") ? `**${inner.replace(/`([^`\n]+)`/g, "$1")}**` : full,
+    );
+    text = normalizeNestedListIndent(text);
   }
 
   text = text
@@ -295,6 +342,19 @@ function cleanHeadingTitle(raw: string): string {
     .trim();
 }
 
+function trimSectionEdges(body: string): string {
+  const lines = body.split("\n");
+  let start = 0;
+  let end = lines.length;
+  while (start < end && (!lines[start]!.trim() || STANDALONE_HR_RE.test(lines[start]!))) {
+    start += 1;
+  }
+  while (end > start && (!lines[end - 1]!.trim() || STANDALONE_HR_RE.test(lines[end - 1]!))) {
+    end -= 1;
+  }
+  return lines.slice(start, end).join("\n").trim();
+}
+
 function splitMarkdownSections(markdown: string): ParsedSection[] {
   const lines = markdown.split("\n");
   const sections: ParsedSection[] = [];
@@ -303,7 +363,7 @@ function splitMarkdownSections(markdown: string): ParsedSection[] {
   let fence: { char: "`" | "~"; len: number } | null = null;
 
   const pushCurrent = () => {
-    const body = currentBody.join("\n").trim();
+    const body = trimSectionEdges(currentBody.join("\n"));
     if (currentTitle !== null || body) {
       sections.push({ title: currentTitle, body });
     }
@@ -349,7 +409,8 @@ function splitMarkdownSections(markdown: string): ParsedSection[] {
   pushCurrent();
 
   if (sections.length === 0) {
-    return [{ title: null, body: markdown.trim() }];
+    const body = trimSectionEdges(markdown);
+    return [{ title: null, body: body || markdown.trim() }];
   }
 
   if (sections.length <= 4) return sections;
