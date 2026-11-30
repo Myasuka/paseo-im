@@ -15,6 +15,7 @@ import type { AdapterContext, ChannelAdapter } from "../server/channels/types.ts
 import { decisionsPath, outboxPath, readWatermark } from "../server/bots-plus-outbox.ts";
 import { applyOwnerPairing, OwnerPairingBook } from "../server/owner-pairing.ts";
 import type { NormalizedMessage, OutboundText, SendResult } from "../shared/model.ts";
+import type { StreamProgressUpdate } from "../server/timeline-progress.ts";
 
 const CONNECTION_ID = "00000000-0000-4000-8000-000000000001";
 const AGENT_ID = "agent-1";
@@ -667,4 +668,160 @@ test("无 pending 配对：同形文本不拦不回显，走正常流程派发",
   const job = h.state.job("m1");
   assert.equal(job?.delivery, "done");
   h.deferred.stop();
+});
+
+// ── 飞书流式进度观察与秒回/收口表情生命周期 ──
+
+test("deliver：秒回 ⏳ 表情，成功时移除 ⏳ 并添加 ✅；失败时移除 ⏳ 并调用 streamAbandon", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-stream-"));
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  const queue = new AgentQueue();
+  const deferred = new DeferredRegistry({ sweep: async () => false, intervalMs: 60_000 });
+  const events: string[] = [];
+  const abandons: (string | undefined)[] = [];
+  const streamUpdates: StreamProgressUpdate[] = [];
+  const sent: OutboundText[] = [];
+
+  const streamAdapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "stream",
+      markdown: "native",
+      uploadImage: true,
+      uploadFile: true,
+      reactions: true,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: false,
+    },
+    async start() {},
+    async stop() {},
+    async sendText(outbound) {
+      sent.push(outbound);
+      return { messageId: `out-${sent.length}` };
+    },
+    async addReaction(messageId, _chatId, emoji) {
+      events.push(`add:${messageId}:${emoji}`);
+    },
+    async removeReaction(messageId, _chatId, emoji) {
+      events.push(`remove:${messageId}:${emoji}`);
+    },
+    async streamStart() {
+      events.push("streamStart");
+      return { streamId: "stream-1" };
+    },
+    async streamUpdate(_streamId, update) {
+      streamUpdates.push(update);
+    },
+    async streamFinish(_streamId, text) {
+      events.push(`streamFinish:${text}`);
+      return { messageId: "card-msg-1" };
+    },
+    async streamAbandon(_streamId, reason) {
+      abandons.push(reason);
+      events.push(`streamAbandon:${reason ?? ""}`);
+    },
+  };
+
+  let waitMode: "ok" | "fail" = "ok";
+  let currentEntries: unknown[] = [];
+  let subscribedHandler: ((ev: unknown) => void) | undefined;
+  let unsubscribed = false;
+
+  const handle = {
+    id: AGENT_ID,
+    async refresh() {
+      return {
+        agent: {
+          id: AGENT_ID,
+          status: "idle",
+          archivedAt: null,
+          activeTurn: false,
+          workspaceId: "ws-1",
+          cwd: "/tmp",
+          pendingPermissions: null,
+        },
+      };
+    },
+    async send() {},
+    waitForFinish: async () => {
+      // 触发时间线流事件，驱动提前 refetch 并验证退订清理
+      currentEntries = [
+        { seqEnd: 1, item: { type: "user_message", messageId: "old" } },
+        {
+          seqEnd: 2,
+          item: {
+            type: "tool_call",
+            name: "read_file",
+            status: "completed",
+            detail: { type: "read", filePath: "/workspace/demo/bridge.ts" },
+          },
+        },
+      ];
+      subscribedHandler?.({ type: "agent_stream", payload: { event: { type: "timeline" } } });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      if (waitMode === "fail") {
+        return { status: "error", final: null, error: "执行报错", lastMessage: null };
+      }
+      return { status: "idle", final: null, error: null, lastMessage: "流式最终答案" };
+    },
+    async respondToPermission() {},
+    timeline: {
+      refetch: async () => ({ epoch: "e1", entries: currentEntries, error: null }),
+      subscribe: (handler: (ev: unknown) => void) => {
+        subscribedHandler = handler;
+        return () => {
+          unsubscribed = true;
+        };
+      },
+    },
+  };
+
+  const deps: BridgeDeps = {
+    connectionId: CONNECTION_ID,
+    config: () => connection({ kind: "agent", agentId: AGENT_ID, sharedHistory: false }),
+    adapter: () => streamAdapter,
+    state,
+    queue,
+    daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+    settings: async () => imSettings.schema.parse({}),
+    deferred: { track: (id) => deferred.track(id), resolve: (id) => deferred.resolve(id) },
+    signal: new AbortController().signal,
+    log: () => {},
+  };
+  const bridge = new Bridge(deps, new Router(deps.daemon));
+
+  await bridge.handle(dmMessage({ messageId: "m-ok" }));
+  await queue.idle();
+  assert.equal(events[0], "add:m-ok:⏳");
+  assert.ok(events.includes("streamStart"));
+  assert.ok(events.includes("streamFinish:流式最终答案"));
+  assert.ok(events.includes("remove:m-ok:⏳"));
+  assert.ok(events.includes("add:m-ok:✅"));
+  assert.equal(unsubscribed, true, "waitForTask 结束必须退订时间线");
+  assert.ok(
+    streamUpdates.some((u) => u.activeLabel === "已派发请求，等待模型响应…"),
+    "应推送派发阶段提示",
+  );
+  assert.ok(
+    streamUpdates.some((u) => u.steps.some((s) => s.label === "读取文件" && s.detail === "bridge.ts")),
+    "应推送从 timeline 提取的实时步骤",
+  );
+
+  // 失败路径：移除 ⏳、不加 ✅、调用 streamAbandon
+  events.length = 0;
+  unsubscribed = false;
+  waitMode = "fail";
+  await bridge.handle(dmMessage({ messageId: "m-fail" }));
+  await queue.idle();
+  assert.equal(events[0], "add:m-fail:⏳");
+  assert.ok(events.includes("remove:m-fail:⏳"));
+  assert.ok(!events.includes("add:m-fail:✅"));
+  assert.equal(abandons.length, 1);
+  assert.match(abandons[0] ?? "", /执行报错/);
+  assert.equal(unsubscribed, true);
+
+  await rm(root, { recursive: true, force: true });
+  deferred.stop();
 });

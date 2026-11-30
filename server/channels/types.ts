@@ -11,6 +11,7 @@ import type {
   SendResult,
 } from "../../shared/model.ts";
 import type { ImSettings } from "../../shared/settings.ts";
+import type { StreamProgressUpdate } from "../timeline-progress.ts";
 
 export interface AdapterContext<C extends Connection = Connection> {
   connectionId: string;
@@ -38,10 +39,13 @@ export interface ChannelAdapter {
   sendMedia?(outbound: OutboundMedia): Promise<SendResult>;
   editMessage?(messageId: string, chatId: string, text: string): Promise<void>;
   streamStart?(chatId: string, threadId?: string): Promise<{ streamId: string }>;
+  streamUpdate?(streamId: string, update: StreamProgressUpdate): Promise<void>;
   streamAppend?(streamId: string, text: string): Promise<void>;
   streamFinish?(streamId: string, text: string): Promise<{ messageId?: string }>;
+  streamAbandon?(streamId: string, reason?: string): Promise<void>;
   sendTyping?(chatId: string): Promise<void>;
   addReaction?(messageId: string, chatId: string, emoji: string): Promise<void>;
+  removeReaction?(messageId: string, chatId: string, emoji: string): Promise<void>;
   leaveChat?(chatId: string): Promise<void>;
   /** Credential/transport sanity check invoked from the settings screen. */
   testConnection?(): Promise<{ ok: boolean; detail?: string }>;

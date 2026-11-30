@@ -22,6 +22,11 @@ import { isAuthorized, deniedHint } from "./policy.ts";
 import { createProgressSink, type ProgressSink } from "./progress.ts";
 import { Router, resolveTarget } from "./routing.ts";
 import type { Job, StateStore } from "./state-store.ts";
+import {
+  extractTimelineProgress,
+  type StreamProgressUpdate,
+  type TimelineEntryLike,
+} from "./timeline-progress.ts";
 
 const maxInputChars = 12_000;
 const progressIntervalMs = 8_000;
@@ -370,10 +375,16 @@ export class Bridge {
     return createProgressSink(this.deps.adapter(), job.chatId, job.threadId ?? undefined, this.deps.log);
   }
 
-  private async answerWithTimeout(job: Job, sink: ProgressSink, budgetMs: number): Promise<string> {
+  private async answerWithTimeout(
+    job: Job,
+    sink: ProgressSink,
+    budgetMs: number,
+    onProgress: (patch: Partial<Omit<StreamProgressUpdate, "elapsedSeconds">>) => Promise<void>,
+    observeSignal: AbortSignal,
+  ): Promise<string> {
     const timeout = Promise.withResolvers<never>();
     const timer = setTimeout(() => timeout.reject(new DeferredTimeoutError()), budgetMs);
-    const wait = this.answer(job, sink);
+    const wait = this.answer(job, sink, onProgress, observeSignal);
     try {
       return await Promise.race([wait, timeout.promise]);
     } catch (error) {
@@ -391,18 +402,69 @@ export class Bridge {
     const { state, adapter: readAdapter } = this.deps;
     const job = state.job(jobId);
     if (!job || job.delivery === "done") return;
+    const startAdapter = readAdapter();
+    const pendingAckReaction =
+      startAdapter.capabilities.reactions && startAdapter.addReaction
+        ? startAdapter.addReaction(job.messageId, job.chatId, "⏳").catch(() => {})
+        : null;
     const sink = this.progress(job);
+    const observeController = new AbortController();
+    const onParentAbort = () => observeController.abort();
+    if (this.deps.signal.aborted) observeController.abort();
+    else this.deps.signal.addEventListener("abort", onParentAbort, { once: true });
+
+    let settled = false;
+    let latestProgress: StreamProgressUpdate = {
+      elapsedSeconds: 0,
+      activeLabel: "正在处理…",
+      steps: [],
+    };
+    const elapsedNow = () => Math.max(0, Math.round((Date.now() - job.createdAt) / 1000));
+    const pushProgress = async (
+      patch: Partial<Omit<StreamProgressUpdate, "elapsedSeconds">>,
+    ): Promise<void> => {
+      if (settled) return;
+      latestProgress = {
+        ...latestProgress,
+        ...patch,
+        elapsedSeconds: elapsedNow(),
+      };
+      if (sink.update) {
+        await sink.update(latestProgress).catch(() => {});
+      } else {
+        await sink.refresh(latestProgress.elapsedSeconds, latestProgress.activeLabel).catch(() => {});
+      }
+    };
+    const swapReaction = async (addDone: boolean): Promise<void> => {
+      if (pendingAckReaction) await pendingAckReaction;
+      const currentAdapter = readAdapter();
+      if (!currentAdapter.capabilities.reactions) return;
+      await currentAdapter.removeReaction?.(job.messageId, job.chatId, "⏳").catch(() => {});
+      if (addDone) {
+        await currentAdapter.addReaction?.(job.messageId, job.chatId, "✅").catch(() => {});
+      }
+    };
+
     const timer = setInterval(() => {
-      const elapsed = Math.round((Date.now() - job.createdAt) / 1000);
-      void sink.refresh(elapsed).catch(() => {});
+      if (settled) return;
+      const elapsed = elapsedNow();
+      latestProgress = { ...latestProgress, elapsedSeconds: elapsed };
+      const call = sink.update
+        ? sink.update(latestProgress)
+        : sink.refresh(elapsed, latestProgress.activeLabel);
+      void call.catch(() => {});
     }, progressIntervalMs);
+    timer.unref?.();
     try {
       await sink.start();
       const settings = await this.deps.settings();
       const budgetMs = Math.max(60_000, settings.deferTimeoutMinutes * 60_000);
-      const answer = await this.answerWithTimeout(job, sink, budgetMs);
+      const answer = await this.answerWithTimeout(job, sink, budgetMs, pushProgress, observeController.signal);
+      settled = true;
+      observeController.abort();
       const hit = this.sensitiveHit(job, answer);
       if (hit) {
+        await swapReaction(false);
         await this.blockAnswer(job, hit, sink);
         return;
       }
@@ -422,15 +484,20 @@ export class Bridge {
         });
         if (sent.messageId) readAdapter().rememberOwnMessage?.(sent.messageId);
       }
+      await swapReaction(true);
       state.updateJob(jobId, { answer, delivery: "done" });
       this.deps.deferred.resolve(jobId);
     } catch (error) {
-      await sink.abandon().catch(() => {});
-      if (this.deps.signal.aborted) return;
-      const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
-      this.deps.log("error", `投递失败（${jobId}）：${raw}`);
-      this.deps.log("error", `投递失败原因（${jobId}）：${userMessage(error)}`);
+      settled = true;
+      observeController.abort();
       if (error instanceof DeferredTimeoutError) {
+        await sink
+          .abandon("等待模型回复超时。任务仍在后台运行，完成后会把结果补发到这里。")
+          .catch(() => {});
+        if (this.deps.signal.aborted) return;
+        const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
+        this.deps.log("error", `投递失败（${jobId}）：${raw}`);
+        this.deps.log("error", `投递失败原因（${jobId}）：${userMessage(error)}`);
         await state.mutate((draft) => {
           const entry = draft.jobs[jobId];
           if (entry) entry.deadlineAt = Date.now() + 60_000;
@@ -446,11 +513,20 @@ export class Bridge {
         return;
       }
       const text = userMessage(error);
+      await sink.abandon(text).catch(() => {});
+      await swapReaction(false);
+      if (this.deps.signal.aborted) return;
+      const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
+      this.deps.log("error", `投递失败（${jobId}）：${raw}`);
+      this.deps.log("error", `投递失败原因（${jobId}）：${text}`);
       state.updateJob(jobId, { failure: text });
       await readAdapter()
         .sendText({ chatId: job.chatId, threadId: job.threadId ?? undefined, text })
         .catch(() => {});
     } finally {
+      settled = true;
+      observeController.abort();
+      this.deps.signal.removeEventListener("abort", onParentAbort);
       clearInterval(timer);
     }
   }
@@ -508,9 +584,136 @@ export class Bridge {
     this.deps.deferred.resolve(job.messageId);
   }
 
-  private async answer(job: Job, sink: ProgressSink): Promise<string> {
+  private observeTimelineProgress(
+    agent: ReturnType<PaseoApi["agents"]["ref"]>,
+    getAfterSeq: () => number,
+    onProgress: (patch: Partial<Omit<StreamProgressUpdate, "elapsedSeconds">>) => Promise<void>,
+    observeSignal: AbortSignal,
+  ): () => void {
+    const timeline = agent.timeline as Partial<typeof agent.timeline> | undefined;
+    if (!timeline || typeof timeline.refetch !== "function") {
+      return () => {};
+    }
+    let stopped = observeSignal.aborted;
+    let inFlight = false;
+    let lastFetchAt = 0;
+    let lastPushAt = 0;
+    let lastSignature = "";
+    let throttleTimer: ReturnType<typeof setTimeout> | undefined;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let unsubscribe: (() => void) | undefined;
+
+    const pull = async () => {
+      if (stopped || inFlight) return;
+      inFlight = true;
+      lastFetchAt = Date.now();
+      try {
+        const page = await timeline.refetch!({ direction: "tail", limit: 40 });
+        if (stopped) return;
+        const entries = (page?.entries ?? []) as ReadonlyArray<TimelineEntryLike>;
+        const extracted = extractTimelineProgress(entries, getAfterSeq());
+        if (extracted.steps.length === 0 && !extracted.draftPreview) return;
+        const signature = JSON.stringify({
+          activeLabel: extracted.activeLabel ?? "",
+          steps: extracted.steps,
+          draftPreview: extracted.draftPreview ?? "",
+        });
+        const now = Date.now();
+        if (signature !== lastSignature || now - lastPushAt >= 6_000) {
+          lastSignature = signature;
+          lastPushAt = now;
+          await onProgress({
+            ...(extracted.activeLabel ? { activeLabel: extracted.activeLabel } : {}),
+            steps: extracted.steps,
+            draftPreview: extracted.draftPreview,
+          });
+        }
+      } catch {
+        // 时间线拉取异常不中断主等待流程
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const scheduleThrottledPull = () => {
+      if (stopped) return;
+      const sinceLast = Date.now() - lastFetchAt;
+      if (sinceLast >= 1_200) {
+        void pull();
+        return;
+      }
+      if (throttleTimer) return;
+      throttleTimer = setTimeout(() => {
+        throttleTimer = undefined;
+        void pull();
+      }, Math.max(0, 1_200 - sinceLast));
+      throttleTimer.unref?.();
+    };
+
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = undefined;
+      }
+      if (throttleTimer) {
+        clearTimeout(throttleTimer);
+        throttleTimer = undefined;
+      }
+      observeSignal.removeEventListener("abort", stop);
+      if (unsubscribe) {
+        try {
+          unsubscribe();
+        } catch {
+          // ignore unsubscribe failure
+        }
+        unsubscribe = undefined;
+      }
+    };
+
+    if (stopped) return stop;
+    observeSignal.addEventListener("abort", stop, { once: true });
+
+    if (typeof timeline.subscribe === "function") {
+      try {
+        const sub = timeline.subscribe((event) => {
+          if (stopped) return;
+          const payload = event as { type?: unknown; event?: { type?: unknown } } | undefined;
+          if (payload?.type === "agent.timeline.error" || payload?.event?.type === "error") return;
+          if (payload?.type === "agent_stream" || payload?.event !== undefined) {
+            scheduleThrottledPull();
+          }
+        });
+        if (typeof sub === "function") {
+          unsubscribe = sub;
+          const maybeReady = (sub as { ready?: Promise<unknown> }).ready;
+          if (maybeReady && typeof maybeReady.catch === "function") {
+            void maybeReady.catch(() => {});
+          }
+        }
+      } catch {
+        // 订阅失败时仍由轮询兜底
+      }
+    }
+
+    pollTimer = setInterval(() => {
+      void pull();
+    }, 2_000);
+    pollTimer.unref?.();
+
+    return stop;
+  }
+
+  private async answer(
+    job: Job,
+    sink: ProgressSink,
+    onProgress: (patch: Partial<Omit<StreamProgressUpdate, "elapsedSeconds">>) => Promise<void>,
+    observeSignal: AbortSignal,
+  ): Promise<string> {
     const api = await this.deps.daemon();
     if (!job.agentId) {
+      await onProgress({ activeLabel: "正在准备会话路由…" });
       const prepared = await this.router.prepare(
         this.deps.config(),
         this.deps.state,
@@ -536,15 +739,18 @@ export class Bridge {
     }
     return this.deps.queue.run(`agent:${job.agentId}`, async () => {
       const agent = api.agents.ref(job.agentId!);
+      let afterSeq = job.questionReply?.followUpAfter?.seq ?? job.after?.seq ?? 0;
       if (!job.questionReply && job.dispatch !== "sent") {
         const check = await inspectLinkedAgent(agent, job.agentId!);
         if (!check.ok) {
           throw new UserFacingError(check.message);
         }
         if (check.snapshot.agent.activeTurn) {
+          await onProgress({ activeLabel: "等待当前回合空闲…" });
           await waitForTask(agent, this.deps.signal);
         }
         const after = await this.timelineAfter(agent);
+        afterSeq = after.seq;
         this.deps.state.updateJob(job.messageId, { dispatch: "sending", after });
         const identity = messageIdentity(this.deps.connectionId, job.messageId);
         const alreadySent = await this.findDispatch(agent, identity);
@@ -558,12 +764,19 @@ export class Bridge {
           await agent.send(prompt, { messageId: identity, activeTurnBehavior: "steer" });
         }
         this.deps.state.updateJob(job.messageId, { dispatch: "sent" });
+        await onProgress({ activeLabel: "已派发请求，等待模型响应…" });
       }
       const prior = new Set(this.pendingQuestionIds(job.agentId!));
-      const result = await waitForTask(agent, this.deps.signal, async (question) => {
-        prior.add(question.requestId);
-        await this.notifyQuestion(job, api, question);
-      }, prior);
+      const stopObserver = this.observeTimelineProgress(agent, () => afterSeq, onProgress, observeSignal);
+      let result;
+      try {
+        result = await waitForTask(agent, this.deps.signal, async (question) => {
+          prior.add(question.requestId);
+          await this.notifyQuestion(job, api, question);
+        }, prior);
+      } finally {
+        stopObserver();
+      }
       if (result.status === "idle") {
         const text = result.lastMessage?.trim();
         if (!text) throw new UserFacingError("任务已完成，但没有产生文本回复。");

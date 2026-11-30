@@ -40,19 +40,28 @@ import type {
   ChannelDefinition,
   ConfiguredFields,
 } from "../types.ts";
+import type { StreamProgressUpdate } from "../../timeline-progress.ts";
+import {
+  buildAbandonCard,
+  buildAnswerCard,
+  buildProgressCard,
+  CARD_MAX_BYTES as FORMAT_CARD_MAX_BYTES,
+  sanitizeFeishuPlainText,
+} from "./card-format.ts";
 
 export type FeishuConnection = Extract<Connection, { channel: "feishu" }>;
 
 /** 飞书单条文本消息分块上限（任务规定的 4 000 字，≤ 卡片 18 000 字节预算）。 */
 const MAX_CHUNK_CHARS = 4_000;
 /** cardkit 卡片实体上限 18 000 字节；留出安全余量给包裹结构。 */
-const CARD_MAX_BYTES = 17_000;
+const CARD_MAX_BYTES = FORMAT_CARD_MAX_BYTES;
 /** 媒体上传（图片/文件）单文件上限。 */
 const MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
 /** 瞬时故障重连退避，直到 ctx.signal abort。 */
 const RECONNECT_DELAYS_MS = [1_000, 3_000, 5_000, 10_000, 30_000] as const;
 const SEEN_CAP = 1_000;
 const STREAMS_CAP = 32;
+const REACTIONS_CAP = 256;
 const PROGRESS_PLACEHOLDER = "⏳ 正在处理…";
 
 const adapterStateSchema = z
@@ -126,6 +135,9 @@ export interface LarkClientLike {
           data: { reaction_type: { emoji_type: string } };
           path: { message_id: string };
         }): Promise<LarkEnvelope<{ reaction_id?: string }>>;
+        delete?(payload: {
+          path: { message_id: string; reaction_id: string };
+        }): Promise<LarkEnvelope<unknown>>;
       };
       chat: {
         get(payload: {
@@ -265,6 +277,10 @@ interface StreamRecord {
   sequence: number;
   broken: boolean;
   finished: boolean;
+  chain: Promise<void>;
+  draining: boolean;
+  pendingProgress: StreamProgressUpdate | null;
+  lastProgress: StreamProgressUpdate | null;
 }
 
 function str(value: unknown): string {
@@ -454,7 +470,7 @@ function sanitizeName(name: string, fallback: string): string {
   return cleaned || fallback;
 }
 
-/** 常用 emoji → 飞书 emoji_type；已是大写键名的直接透传。 */
+/** 常用 emoji → 飞书 emoji_type；英文枚举（含 PascalCase）直接透传。 */
 const EMOJI_TYPES: Record<string, string> = {
   "👍": "THUMBSUP",
   "👎": "THUMBSDOWN",
@@ -464,13 +480,20 @@ const EMOJI_TYPES: Record<string, string> = {
   "😄": "SMILE",
   "😂": "LAUGH",
   "🎉": "PARTY",
+  "⏳": "Typing",
+  "⌨️": "Typing",
+  "⌨": "Typing",
+  "👀": "OnIt",
+  "🤔": "THINKING",
+  "❌": "CrossMark",
 };
 
 function emojiTypeOf(emoji: string): string {
-  const mapped = EMOJI_TYPES[emoji] ?? EMOJI_TYPES[emoji.trim()];
+  const trimmed = emoji.trim();
+  const mapped = EMOJI_TYPES[emoji] ?? EMOJI_TYPES[trimmed];
   if (mapped) return mapped;
-  if (/^[A-Z][A-Z0-9_]*$/.test(emoji.trim())) return emoji.trim();
-  throw new UserFacingError(`不支持的表情回复：${emoji.trim() || "(空)"}。`);
+  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(trimmed)) return trimmed;
+  throw new UserFacingError(`不支持的表情回复：${trimmed || "(空)"}。`);
 }
 
 function pushCapped(list: string[], value: string, cap: number): void {
@@ -478,12 +501,26 @@ function pushCapped(list: string[], value: string, cap: number): void {
   if (list.length > cap) list.splice(0, list.length - cap);
 }
 
-/** cardkit 卡片 JSON 2.0：单 markdown 元素，承载进度与最终回复。 */
-function progressCard(markdown: string): Record<string, unknown> {
+function parseAppendSnapshot(
+  text: string,
+  prev: StreamProgressUpdate | null,
+): StreamProgressUpdate {
+  const match = /^⏳\s*(\d+)s(?:\s*·\s*(.+))?$/.exec(text.trim());
+  if (match) {
+    const elapsedSeconds = Number(match[1]) || 0;
+    const label = match[2]?.trim() || "正在处理…";
+    return {
+      elapsedSeconds,
+      activeLabel: label,
+      steps: prev?.steps ?? [],
+      ...(prev?.draftPreview ? { draftPreview: prev.draftPreview } : {}),
+    };
+  }
   return {
-    schema: "2.0",
-    config: { update_multi: true },
-    body: { elements: [{ tag: "markdown", content: markdown }] },
+    elapsedSeconds: prev?.elapsedSeconds ?? 0,
+    activeLabel: text.trim() || "正在处理…",
+    steps: prev?.steps ?? [],
+    ...(prev?.draftPreview ? { draftPreview: prev.draftPreview } : {}),
   };
 }
 
@@ -539,6 +576,7 @@ export class FeishuAdapter implements ChannelAdapter {
   #seen: string[] = [];
   #own: string[] = [];
   #streams = new Map<string, StreamRecord>();
+  #reactions = new Map<string, string>();
   #reconnectTimer: NodeJS.Timeout | null = null;
   #reconnectIndex = 0;
   #started = false;
@@ -600,7 +638,7 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   async sendText(outbound: OutboundText): Promise<SendResult> {
-    const text = outbound.text.trim();
+    const text = sanitizeFeishuPlainText(outbound.text).trim();
     if (!text) return {};
     const client = this.#requireClient();
     const chunks = splitChunks(text, this.capabilities.maxChunkChars);
@@ -692,10 +730,14 @@ export class FeishuAdapter implements ChannelAdapter {
     const client = this.#client;
     if (client) {
       try {
+        const initialCard = buildProgressCard(
+          { elapsedSeconds: 0, activeLabel: "正在处理…", steps: [] },
+          { connectionName: this.#ctx.config.name },
+        );
         const created = unwrap(
           "创建进度卡片",
           await client.cardkit.v1.card.create({
-            data: { type: "card_json", data: JSON.stringify(progressCard(PROGRESS_PLACEHOLDER)) },
+            data: { type: "card_json", data: JSON.stringify(initialCard) },
           }),
         );
         cardId = nonEmpty(created.data?.card_id);
@@ -704,7 +746,7 @@ export class FeishuAdapter implements ChannelAdapter {
           chatId,
           threadId,
           undefined,
-          "card",
+          "interactive",
           JSON.stringify({ type: "card", data: { card_id: cardId } }),
         );
       } catch (error) {
@@ -725,14 +767,24 @@ export class FeishuAdapter implements ChannelAdapter {
       sequence: 1,
       broken: cardId === null,
       finished: false,
+      chain: Promise.resolve(),
+      draining: false,
+      pendingProgress: null,
+      lastProgress: null,
     });
     return { streamId };
+  }
+
+  async streamUpdate(streamId: string, update: StreamProgressUpdate): Promise<void> {
+    const record = this.#streams.get(streamId);
+    if (!record || record.finished) return;
+    await this.#enqueueStreamProgress(record, update);
   }
 
   async streamAppend(streamId: string, text: string): Promise<void> {
     const record = this.#streams.get(streamId);
     if (!record || record.finished) return;
-    await this.#updateProgressCard(record, text);
+    await this.#enqueueStreamProgress(record, parseAppendSnapshot(text, record.lastProgress));
   }
 
   async streamFinish(streamId: string, text: string): Promise<{ messageId?: string }> {
@@ -740,39 +792,112 @@ export class FeishuAdapter implements ChannelAdapter {
     if (!record) throw new Error(`飞书流式回复记录不存在：${streamId}`);
     this.#streams.delete(streamId);
     record.finished = true;
-    const content = text.trim();
-    if (record.cardId && !record.broken) {
-      if (Buffer.byteLength(content, "utf8") > CARD_MAX_BYTES) {
-        // 卡片放不下：卡片提示，完整内容分条发送，避免丢内容。
-        await this.#updateProgressCard(record, "回复内容较长，以下分条发送：");
-        const sent = await this.sendText({
-          chatId: record.chatId,
-          threadId: record.threadId,
-          text: content,
+    record.pendingProgress = null;
+    const rawContent = text.trim();
+
+    const run = record.chain.then(async (): Promise<{ messageId?: string }> => {
+      if (record.cardId && !record.broken) {
+        const card = buildAnswerCard(rawContent || PROGRESS_PLACEHOLDER, {
+          connectionName: this.#ctx.config.name,
+          progress: record.lastProgress,
         });
-        return { messageId: sent.messageId ?? record.messageId };
+        const cardJson = JSON.stringify(card);
+        if (Buffer.byteLength(cardJson, "utf8") > CARD_MAX_BYTES) {
+          // 卡片放不下：卡片提示，完整内容分条发送，避免丢内容。
+          const noticeCard = buildAnswerCard("回复内容较长，以下分条发送：", {
+            connectionName: this.#ctx.config.name,
+            progress: record.lastProgress,
+          });
+          await this.#pushCard(record, noticeCard);
+          const sent = await this.sendText({
+            chatId: record.chatId,
+            threadId: record.threadId,
+            text: rawContent,
+          });
+          return { messageId: sent.messageId ?? record.messageId };
+        }
+        if (await this.#pushCard(record, card)) {
+          return { messageId: record.messageId };
+        }
       }
-      if (await this.#updateProgressCard(record, content || PROGRESS_PLACEHOLDER)) {
-        return { messageId: record.messageId };
-      }
-    }
-    if (!content) return { messageId: record.messageId };
-    return this.sendText({ chatId: record.chatId, threadId: record.threadId, text: content });
+      if (!rawContent) return { messageId: record.messageId };
+      return this.sendText({ chatId: record.chatId, threadId: record.threadId, text: rawContent });
+    });
+    record.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async streamAbandon(streamId: string, reason?: string): Promise<void> {
+    const record = this.#streams.get(streamId);
+    if (!record || record.finished) return;
+    this.#streams.delete(streamId);
+    record.finished = true;
+    record.pendingProgress = null;
+
+    const run = record.chain.then(async (): Promise<void> => {
+      if (!record.cardId || record.broken) return;
+      const card = buildAbandonCard(reason, {
+        connectionName: this.#ctx.config.name,
+        progress: record.lastProgress,
+      });
+      await this.#pushCard(record, card);
+    });
+    record.chain = run.catch(() => {});
+    await run;
   }
 
   async addReaction(messageId: string, _chatId: string, emoji: string): Promise<void> {
     const client = this.#requireClient();
-    unwrap(
+    const emojiType = emojiTypeOf(emoji);
+    const response = unwrap(
       "添加表情回复",
       await client.im.v1.messageReaction
         .create({
           path: { message_id: messageId },
-          data: { reaction_type: { emoji_type: emojiTypeOf(emoji) } },
+          data: { reaction_type: { emoji_type: emojiType } },
         })
         .catch((error: unknown) => {
           throw feishuError("添加表情回复", error);
         }),
     );
+    const reactionId = nonEmpty(response.data?.reaction_id);
+    if (reactionId) {
+      const key = `${messageId}:${emojiType}`;
+      this.#reactions.delete(key);
+      if (this.#reactions.size >= REACTIONS_CAP) {
+        const oldest = this.#reactions.keys().next().value;
+        if (oldest !== undefined) this.#reactions.delete(oldest);
+      }
+      this.#reactions.set(key, reactionId);
+    }
+  }
+
+  async removeReaction(messageId: string, _chatId: string, emoji: string): Promise<void> {
+    const client = this.#client;
+    if (!client) return;
+    let emojiType: string;
+    try {
+      emojiType = emojiTypeOf(emoji);
+    } catch {
+      return;
+    }
+    const key = `${messageId}:${emojiType}`;
+    const reactionId = this.#reactions.get(key);
+    if (!reactionId) return;
+    this.#reactions.delete(key);
+    const deleter = client.im.v1.messageReaction.delete;
+    if (!deleter) return;
+    try {
+      unwrap(
+        "移除表情回复",
+        await deleter({ path: { message_id: messageId, reaction_id: reactionId } }),
+      );
+    } catch (error) {
+      this.#ctx.log("warn", `飞书移除表情回复失败（已忽略）：${descriptionOf(error)}`);
+    }
   }
 
   async leaveChat(chatId: string): Promise<void> {
@@ -935,6 +1060,7 @@ export class FeishuAdapter implements ChannelAdapter {
     this.#ws?.close?.({});
     this.#ws = null;
     this.#streams.clear();
+    this.#reactions.clear();
   }
 
   async #handleEvent(event: FeishuReceiveEvent): Promise<void> {
@@ -1079,10 +1205,36 @@ export class FeishuAdapter implements ChannelAdapter {
     return id;
   }
 
-  /** 全量更新卡片 markdown；失败置 broken（后续走直接发送），不向上抛。 */
-  async #updateProgressCard(record: StreamRecord, markdown: string): Promise<boolean> {
+  async #enqueueStreamProgress(record: StreamRecord, update: StreamProgressUpdate): Promise<void> {
+    record.lastProgress = update;
+    if (!record.cardId || record.broken || record.finished) return;
+    record.pendingProgress = update;
+    if (!record.draining) {
+      record.draining = true;
+      const next = record.chain.then(async () => {
+        try {
+          while (record.pendingProgress && !record.finished && !record.broken) {
+            const current = record.pendingProgress;
+            record.pendingProgress = null;
+            await this.#pushCard(
+              record,
+              buildProgressCard(current, { connectionName: this.#ctx.config.name }),
+            );
+          }
+        } finally {
+          record.draining = false;
+        }
+      });
+      record.chain = next.catch(() => {});
+    }
+    await record.chain;
+  }
+
+  /** 全量更新 Card 2.0；失败置 broken（后续走直接发送），不向上抛。 */
+  async #pushCard(record: StreamRecord, card: Record<string, unknown>): Promise<boolean> {
     if (!record.cardId || record.broken) return false;
-    if (Buffer.byteLength(markdown, "utf8") > CARD_MAX_BYTES) return false;
+    const json = JSON.stringify(card);
+    if (Buffer.byteLength(json, "utf8") > CARD_MAX_BYTES) return false;
     try {
       const client = this.#requireClient();
       unwrap(
@@ -1090,7 +1242,7 @@ export class FeishuAdapter implements ChannelAdapter {
         await client.cardkit.v1.card.update({
           path: { card_id: record.cardId },
           data: {
-            card: { type: "card_json", data: JSON.stringify(progressCard(markdown)) },
+            card: { type: "card_json", data: json },
             sequence: record.sequence++,
           },
         }),

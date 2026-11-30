@@ -21,6 +21,7 @@ import {
   type LarkMessageItem,
   type LarkResourceResult,
 } from "../../server/channels/feishu/index.ts";
+import { extractCardMarkdown } from "../../server/channels/feishu/card-format.ts";
 import { UserFacingError } from "../../shared/errors.ts";
 import type { NormalizedMessage } from "../../shared/model.ts";
 import type { ImSettings } from "../../shared/settings.ts";
@@ -63,10 +64,9 @@ interface CardRecord {
   sequence: number;
 }
 
-/** 读取卡片 JSON 2.0 首个 markdown 元素内容。 */
+/** 读取卡片 JSON 2.0 内所有 markdown 元素内容。 */
 function cardContent(card: Record<string, unknown> | undefined): string {
-  const body = card?.body as { elements?: { content?: string }[] } | undefined;
-  return body?.elements?.[0]?.content ?? "";
+  return extractCardMarkdown(card);
 }
 
 class FakeLark implements LarkClientLike {
@@ -75,9 +75,12 @@ class FakeLark implements LarkClientLike {
   readonly cardCreates: Record<string, unknown>[] = [];
   readonly cardUpdates: CardRecord[] = [];
   readonly reactions: { message_id: string; emoji_type: string }[] = [];
+  readonly reactionDeletes: { message_id: string; reaction_id: string }[] = [];
   readonly memberDeletes: { chat_id: string; id_list: string[]; member_id_type: string }[] = [];
   readonly resourceGets: { message_id: string; file_key: string; type: string }[] = [];
   messageCounter = 0;
+  reactionCounter = 0;
+  onCardUpdate?: (payload: { card_id: string; sequence: number; data: Record<string, unknown> }) => Promise<void> | void;
   chatInfo: { owner_id?: string; user_manager_id_list?: string[] } = {};
   messageItems: LarkMessageItem[] = [];
   botInfo: unknown = { code: 0, bot: { open_id: BOT_OPEN_ID, app_name: "Paseo 机器人" } };
@@ -141,11 +144,19 @@ class FakeLark implements LarkClientLike {
       },
       messageReaction: {
         create: async (payload) => {
+          this.reactionCounter += 1;
           this.reactions.push({
             message_id: payload.path.message_id,
             emoji_type: payload.data.reaction_type.emoji_type,
           });
-          return { code: 0, data: { reaction_id: "re_1" } };
+          return { code: 0, data: { reaction_id: `re_${this.reactionCounter}` } };
+        },
+        delete: async (payload) => {
+          this.reactionDeletes.push({
+            message_id: payload.path.message_id,
+            reaction_id: payload.path.reaction_id,
+          });
+          return { code: 0 };
         },
       },
       chat: {
@@ -174,9 +185,17 @@ class FakeLark implements LarkClientLike {
         },
         update: async (payload) => {
           if (this.cardUpdateError) throw this.cardUpdateError;
+          const parsed = JSON.parse(payload.data.card.data) as Record<string, unknown>;
+          if (this.onCardUpdate) {
+            await this.onCardUpdate({
+              card_id: payload.path.card_id,
+              sequence: payload.data.sequence,
+              data: parsed,
+            });
+          }
           this.cardUpdates.push({
             card_id: payload.path.card_id,
-            data: JSON.parse(payload.data.card.data) as Record<string, unknown>,
+            data: parsed,
             sequence: payload.data.sequence,
           });
           return { code: 0 };
@@ -661,13 +680,14 @@ test("sendText：业务码非 0 抛用户可读错误", async () => {
   );
 });
 
-test("流式进度：cardkit 卡片创建 → 发送卡片消息 → append/finish 更新 markdown", async () => {
+test("流式进度：cardkit 卡片创建 → interactive 消息 → append/finish 更新 Card 2.0", async () => {
   const harness = await createHarness();
   await harness.adapter.start();
   const { streamId } = await harness.adapter.streamStart!("oc_group1");
   assert.equal(harness.lark.cardCreates.length, 1);
-  assert.equal(cardContent(harness.lark.cardCreates[0]), "⏳ 正在处理…");
-  assert.equal(harness.lark.creates[0]?.msg_type, "card");
+  assert.equal(harness.lark.cardCreates[0]?.schema, "2.0");
+  assert.match(cardContent(harness.lark.cardCreates[0]), /⏳ 0s · 正在处理…/);
+  assert.equal(harness.lark.creates[0]?.msg_type, "interactive");
   assert.deepEqual(JSON.parse(harness.lark.creates[0]?.content ?? "{}"), {
     type: "card",
     data: { card_id: "card_v1_1" },
@@ -677,8 +697,95 @@ test("流式进度：cardkit 卡片创建 → 发送卡片消息 → append/fini
   assert.equal(harness.lark.cardUpdates.length, 2);
   assert.equal(harness.lark.cardUpdates[0]?.sequence, 1);
   assert.equal(harness.lark.cardUpdates[1]?.sequence, 2);
-  assert.equal(cardContent(harness.lark.cardUpdates[1]?.data), "## 答案\n正文");
+  assert.equal(harness.lark.cardUpdates[1]?.data.schema, "2.0");
+  assert.match(cardContent(harness.lark.cardUpdates[1]?.data), /答案[\s\S]*正文/);
   assert.equal(result.messageId, harness.lark.creates[0] ? "om_out_1" : undefined);
+});
+
+test("流式进度：并发 streamUpdate 串行递增 sequence 并合并中间更新，finish 排在在途更新之后", async () => {
+  const harness = await createHarness();
+  await harness.adapter.start();
+  const releaseFirst = Promise.withResolvers<void>();
+  let updateCallCount = 0;
+  harness.lark.onCardUpdate = async () => {
+    updateCallCount += 1;
+    if (updateCallCount === 1) await releaseFirst.promise;
+  };
+
+  const { streamId } = await harness.adapter.streamStart!("oc_group1");
+  const p1 = harness.adapter.streamUpdate!(streamId, {
+    elapsedSeconds: 1,
+    activeLabel: "读取文件",
+    steps: [{ id: "s1", label: "读取文件", status: "running" }],
+  });
+  // 等第一个 update 进入在途 await
+  await delay(10);
+  const p2 = harness.adapter.streamUpdate!(streamId, {
+    elapsedSeconds: 2,
+    activeLabel: "中间被合并步骤",
+    steps: [{ id: "s1", label: "中间被合并步骤", status: "running" }],
+  });
+  const p3 = harness.adapter.streamUpdate!(streamId, {
+    elapsedSeconds: 3,
+    activeLabel: "最终进度步骤",
+    steps: [{ id: "s1", label: "最终进度步骤", status: "done" }],
+  });
+  const pFinish = harness.adapter.streamFinish!(streamId, "## 结论\n完成");
+
+  // 第一条尚未完成，后续不得抢跑
+  assert.equal(harness.lark.cardUpdates.length, 0);
+  releaseFirst.resolve();
+  await Promise.all([p1, p2, p3, pFinish]);
+
+  assert.deepEqual(
+    harness.lark.cardUpdates.map((entry) => entry.sequence),
+    [1, 2],
+    "finish 置 finished 并清空 pendingProgress，仅保留首条在途 + finish 终态卡片",
+  );
+  assert.match(cardContent(harness.lark.cardUpdates[0]?.data), /读取文件/);
+  assert.match(cardContent(harness.lark.cardUpdates[1]?.data), /结论[\s\S]*完成/);
+  assert.match(JSON.stringify(harness.lark.cardUpdates[1]?.data), /collapsible_panel/);
+});
+
+test("流式进度：并发 streamUpdate 队列合并多条未消费更新后按序递增 sequence，streamAbandon 输出中止卡", async () => {
+  const harness = await createHarness();
+  await harness.adapter.start();
+  const releaseFirst = Promise.withResolvers<void>();
+  let updateCallCount = 0;
+  harness.lark.onCardUpdate = async () => {
+    updateCallCount += 1;
+    if (updateCallCount === 1) await releaseFirst.promise;
+  };
+
+  const { streamId } = await harness.adapter.streamStart!("oc_group1");
+  const p1 = harness.adapter.streamUpdate!(streamId, {
+    elapsedSeconds: 1,
+    activeLabel: "第一步",
+    steps: [{ id: "s1", label: "第一步", status: "running" }],
+  });
+  await delay(10);
+  const p2 = harness.adapter.streamUpdate!(streamId, {
+    elapsedSeconds: 2,
+    activeLabel: "第二步被跳过",
+    steps: [{ id: "s2", label: "第二步被跳过", status: "running" }],
+  });
+  const p3 = harness.adapter.streamUpdate!(streamId, {
+    elapsedSeconds: 3,
+    activeLabel: "第三步合并胜出",
+    steps: [{ id: "s3", label: "第三步合并胜出", status: "done" }],
+  });
+  releaseFirst.resolve();
+  await Promise.all([p1, p2, p3]);
+  await harness.adapter.streamAbandon!(streamId, "上游失败");
+
+  assert.deepEqual(
+    harness.lark.cardUpdates.map((entry) => entry.sequence),
+    [1, 2, 3],
+  );
+  assert.match(cardContent(harness.lark.cardUpdates[1]?.data), /第三步合并胜出/);
+  assert.ok(!cardContent(harness.lark.cardUpdates[1]?.data).includes("第二步被跳过"));
+  assert.equal((harness.lark.cardUpdates[2]?.data.header as { template: string }).template, "orange");
+  assert.match(cardContent(harness.lark.cardUpdates[2]?.data), /上游失败/);
 });
 
 test("流式进度：cardkit 无权限 → 警告并回退为直接发送", async () => {
@@ -757,11 +864,35 @@ test("sendMedia：文件超 30MB 拒绝发送", async () => {
   assert.equal(harness.lark.creates.length, 0);
 });
 
-test("addReaction：emoji 映射为飞书 emoji_type", async () => {
+test("addReaction & removeReaction：扩展表情映射、PascalCase 透传与撤销清理", async () => {
   const harness = await createHarness();
   await harness.adapter.start();
   await harness.adapter.addReaction!("om_msg1", "oc_group1", "👍");
-  assert.deepEqual(harness.lark.reactions, [{ message_id: "om_msg1", emoji_type: "THUMBSUP" }]);
+  await harness.adapter.addReaction!("om_msg1", "oc_group1", "⏳");
+  await harness.adapter.addReaction!("om_msg1", "oc_group1", "👀");
+  await harness.adapter.addReaction!("om_msg1", "oc_group1", "🤔");
+  await harness.adapter.addReaction!("om_msg1", "oc_group1", "❌");
+  await harness.adapter.addReaction!("om_msg1", "oc_group1", "OneSecond");
+  assert.deepEqual(harness.lark.reactions, [
+    { message_id: "om_msg1", emoji_type: "THUMBSUP" },
+    { message_id: "om_msg1", emoji_type: "Typing" },
+    { message_id: "om_msg1", emoji_type: "OnIt" },
+    { message_id: "om_msg1", emoji_type: "THINKING" },
+    { message_id: "om_msg1", emoji_type: "CrossMark" },
+    { message_id: "om_msg1", emoji_type: "OneSecond" },
+  ]);
+  await harness.adapter.removeReaction!("om_msg1", "oc_group1", "⏳");
+  assert.deepEqual(harness.lark.reactionDeletes, [
+    { message_id: "om_msg1", reaction_id: "re_2" },
+  ]);
+  // 重复移除或未知消息不抛错
+  await harness.adapter.removeReaction!("om_msg1", "oc_group1", "⏳");
+  await harness.adapter.removeReaction!("om_unknown", "oc_group1", "⏳");
+  // delete 接口缺失或抛错时不阻塞主流程
+  harness.lark.im.v1.messageReaction.delete = async () => {
+    throw new Error("delete unavailable");
+  };
+  await harness.adapter.removeReaction!("om_msg1", "oc_group1", "👍");
   await assert.rejects(harness.adapter.addReaction!("om_msg1", "oc_group1", "看不懂"), UserFacingError);
 });
 
