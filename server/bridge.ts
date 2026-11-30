@@ -14,6 +14,16 @@ import {
   type ParsedQuestion,
 } from "./agents.ts";
 import type { ChannelAdapter } from "./channels/types.ts";
+import {
+  applyBotProposalDecisionViaRpc,
+  formatPendingProposalsSection,
+  parseBotProposalCommand,
+  parseStopCommand,
+  pollCompletedBotRoutines,
+  readPendingProposalsForAgent,
+  readProposalsMap,
+  type PluginRpcCaller,
+} from "./paseo-bots-bridge.ts";
 import { AgentQueue } from "./queue.ts";
 import { appendDecision, parseDecisionCommand, readNewEntries, readWatermark, writeWatermark, type OutboxEntry } from "./bots-plus-outbox.ts";
 import { parsePairingCommand } from "./owner-pairing.ts";
@@ -48,6 +58,12 @@ export interface BridgeDeps {
   /** owner 配对码裁决（im.pairing.start 下发，本桥拦截）：ignored=无 pending 配对（不拦），
    *  paired=命中已写 ownerPairing，rejected=错码/过期/改绑。缺省（无 manager 场景）=不启用。 */
   tryOwnerPairing?: (senderId: string, chatId: string, code: string) => Promise<"ignored" | "paired" | "rejected">;
+  /** Paseo 主目录（用于读取 paseo-bots 提案与路由上下文，可选）。 */
+  home?: string;
+  /** 连接持久化数据目录（用于存储已投递的定时任务运行基线，可选）。 */
+  dataDir?: string;
+  /** 同宿主插件 RPC 调用器（可选）。 */
+  pluginRpc?: PluginRpcCaller;
 }
 
 export function messageIdentity(connectionId: string, messageId: string): string {
@@ -81,11 +97,20 @@ export class Bridge {
   /** P2b 第一步：outbox 单向通知轮询（bots+ 写、本桥消费投递 ownerPairing；decisions 回写=第二步）。
    *  防线①：收件人=ownerPairing.ownerChatId only（未配对=无通道，静默跳过）。
    *  通知文本只拼 allowlist 字段（bots+ 侧已脱敏）；发送失败降级 breadcrumb（watermark 不推进→下轮重试）。 */
-  startOutboxPolling(pollMs = 30_000): void {
+  private readonly manuallyStoppedJobs = new Set<string>();
+  private routinePollInFlight = false;
+
+  startOutboxPolling(pollMs = 15_000): void {
     if (this.outboxTimer || this.deps.signal?.aborted) return;
+    void this.pollBotRoutines().catch((error) => {
+      this.deps.log("warn", `[paseo-bots] 巡检结果初始化失败：${error instanceof Error ? error.message : String(error)}`);
+    });
     this.outboxTimer = setInterval(() => {
       void this.pollOutbox().catch((error) => {
         this.deps.log("warn", `[bots-plus-outbox] 轮询失败：${error instanceof Error ? error.message : String(error)}`);
+      });
+      void this.pollBotRoutines().catch((error) => {
+        this.deps.log("warn", `[paseo-bots] 巡检结果轮询失败：${error instanceof Error ? error.message : String(error)}`);
       });
     }, pollMs);
     this.outboxTimer.unref?.();
@@ -258,6 +283,9 @@ export class Bridge {
       }
       return;
     }
+
+    if (await this.tryHandleInFlightStop(message)) return;
+    if (await this.tryHandleBotProposalCommand(message)) return;
 
     // A reply to a pending question form is control input, never a new task.
     if (message.replyTo?.id) {
@@ -461,7 +489,13 @@ export class Bridge {
       await sink.start();
       const settings = await this.deps.settings();
       const budgetMs = Math.max(60_000, settings.deferTimeoutMinutes * 60_000);
-      const answer = await this.answerWithTimeout(job, sink, budgetMs, pushProgress, observeController.signal);
+      if (this.manuallyStoppedJobs.has(jobId) || state.job(jobId)?.failure) {
+        this.manuallyStoppedJobs.delete(jobId);
+        await sink.abandon("已按用户要求中止。").catch(() => {});
+        await swapReaction(false);
+        return;
+      }
+      let answer = await this.answerWithTimeout(job, sink, budgetMs, pushProgress, observeController.signal);
       settled = true;
       observeController.abort();
       const hit = this.sensitiveHit(job, answer);
@@ -470,6 +504,7 @@ export class Bridge {
         await this.blockAnswer(job, hit, sink);
         return;
       }
+      answer = await this.appendPendingProposals(job, answer);
       const firstChunks = splitChunks(answer, readAdapter().capabilities.maxChunkChars);
       const first = firstChunks[0] ?? answer;
       const replaced = await sink.finish(first).catch((error) => {
@@ -512,6 +547,14 @@ export class Bridge {
             text: "等待模型回复超时。任务仍在后台运行，完成后会把结果补发到这里。",
           })
           .catch(() => {});
+        return;
+      }
+      if (this.manuallyStoppedJobs.delete(jobId)) {
+        await sink.abandon("已按用户要求中止。").catch(() => {});
+        await swapReaction(false);
+        if (!state.job(jobId)?.failure) {
+          state.updateJob(jobId, { failure: "用户已手动中止。" });
+        }
         return;
       }
       const text = userMessage(error);
@@ -925,6 +968,217 @@ export class Bridge {
         if (entry?.question) entry.question.status = "answered";
       }
     });
+  }
+
+  private resolveKnownAgentId(conversationKey: string): string | null {
+    const convAgentId = this.deps.state.get().conversations[conversationKey]?.agentId;
+    if (convAgentId) return convAgentId;
+    const target = resolveTarget(this.deps.config(), conversationKey, this.deps.contractTargets?.());
+    return target?.kind === "agent" ? target.agentId : null;
+  }
+
+  private async tryHandleInFlightStop(message: NormalizedMessage): Promise<boolean> {
+    if (message.media?.length) return false;
+    const cmd = parseStopCommand(message.text ?? "");
+    if (!cmd) return false;
+
+    const conversationKey = keyOf(message);
+    const agentId = this.resolveKnownAgentId(conversationKey);
+    const activeJobs = Object.values(this.deps.state.get().jobs).filter(
+      (job) => job.conversationKey === conversationKey && !job.delivery && !job.failure,
+    );
+
+    let agentRunning = false;
+    let api: PaseoApi | null = null;
+    if (agentId) {
+      api = await this.deps.daemon().catch(() => null);
+      if (api) {
+        const snap = await api.agents.ref(agentId).refresh().catch(() => null);
+        agentRunning = snap?.agent?.status === "running";
+      }
+    }
+
+    if (!activeJobs.length && !agentRunning) {
+      if (cmd.kind === "slash") {
+        const sent = await this.deps
+          .adapter()
+          .sendText({
+            chatId: message.chatId,
+            threadId: message.threadId,
+            replyToId: message.messageId,
+            text: "当前没有正在进行的任务。",
+          })
+          .catch(() => null);
+        if (sent?.messageId) this.deps.adapter().rememberOwnMessage?.(sent.messageId);
+        return true;
+      }
+      return false;
+    }
+
+    for (const job of activeJobs) {
+      this.manuallyStoppedJobs.add(job.messageId);
+      if (job.dispatch !== "sent") {
+        this.deps.state.updateJob(job.messageId, { failure: "用户已手动中止。" });
+      }
+    }
+
+    if (agentId) {
+      const resolvedApi = api ?? (await this.deps.daemon().catch(() => null));
+      if (resolvedApi) {
+        await resolvedApi.agents.ref(agentId).reload().catch((error) => {
+          this.deps.log("warn", `中止 Agent（${agentId}）失败：${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+    }
+
+    const sent = await this.deps
+      .adapter()
+      .sendText({
+        chatId: message.chatId,
+        threadId: message.threadId,
+        replyToId: message.messageId,
+        text: "已中断当前正在执行的任务。你可以继续发送新消息。",
+      })
+      .catch(() => null);
+    if (sent?.messageId) this.deps.adapter().rememberOwnMessage?.(sent.messageId);
+    return true;
+  }
+
+  private async tryHandleBotProposalCommand(message: NormalizedMessage): Promise<boolean> {
+    if (!this.deps.home || !this.deps.pluginRpc || message.media?.length) return false;
+    const cmd = parseBotProposalCommand(message.text ?? "");
+    if (!cmd) return false;
+
+    const conversationKey = keyOf(message);
+    const agentId = this.resolveKnownAgentId(conversationKey);
+    const reply = async (text: string) => {
+      const sent = await this.deps
+        .adapter()
+        .sendText({
+          chatId: message.chatId,
+          threadId: message.threadId,
+          replyToId: message.messageId,
+          text,
+        })
+        .catch(() => null);
+      if (sent?.messageId) this.deps.adapter().rememberOwnMessage?.(sent.messageId);
+    };
+
+    if (!agentId) {
+      if (cmd.bare) return false;
+      await reply("当前会话尚未绑定可用的 Paseo Agent，无法处理提案。");
+      return true;
+    }
+
+    const pendingForAgent = await readPendingProposalsForAgent(this.deps.home, agentId);
+    let targetIds: string[] = [];
+
+    if (cmd.bare) {
+      if (!pendingForAgent.length) return false;
+      if (pendingForAgent.length > 1) {
+        const list = pendingForAgent.map((p) => `- \`${p.id}\``).join("\n");
+        await reply(`当前有 ${pendingForAgent.length} 个待确认提案：\n${list}\n\n请回复 **确认 \`<提案ID>\`** 或 **全部确认**。`);
+        return true;
+      }
+      targetIds = [pendingForAgent[0]!.id];
+    } else if (cmd.all) {
+      if (!pendingForAgent.length) {
+        await reply("当前会话没有待确认的提案。");
+        return true;
+      }
+      targetIds = pendingForAgent.map((p) => p.id);
+    } else {
+      const all = await readProposalsMap(this.deps.home);
+      let boundBotId: string | null | undefined;
+      const getBoundBotId = async (): Promise<string | null> => {
+        if (boundBotId !== undefined) return boundBotId;
+        const api = await this.deps.daemon().catch(() => null);
+        const snap = api ? await api.agents.ref(agentId).refresh().catch(() => null) : null;
+        const rawLabel = snap?.agent?.labels?.["paseo-bots.bot"];
+        boundBotId = typeof rawLabel === "string" ? rawLabel : null;
+        return boundBotId;
+      };
+
+      const notes: string[] = [];
+      for (const rawId of cmd.ids) {
+        const found =
+          all[rawId] ??
+          Object.values(all).find((entry) => entry.id.toLowerCase() === rawId.toLowerCase()) ??
+          null;
+        if (!found) {
+          notes.push(`未找到提案 \`${rawId}\`。`);
+          continue;
+        }
+        const belongsToAgent = found.agentId === agentId || (await getBoundBotId()) === found.botId;
+        if (!belongsToAgent) {
+          notes.push(`提案 \`${found.id}\` 不属于当前机器人，无法在此会话确认。`);
+          continue;
+        }
+        targetIds.push(found.id);
+      }
+      if (!targetIds.length) {
+        await reply(notes.join("\n"));
+        return true;
+      }
+      if (notes.length) {
+        await reply(notes.join("\n"));
+      }
+    }
+
+    const outputs: string[] = [];
+    for (const id of targetIds) {
+      try {
+        const result = await applyBotProposalDecisionViaRpc({
+          pluginRpc: this.deps.pluginRpc,
+          proposalId: id,
+          action: cmd.action,
+        });
+        outputs.push(result.message);
+      } catch (error) {
+        outputs.push(`处理提案 \`${id}\` 失败：${userMessage(error)}`);
+      }
+    }
+    if (outputs.length) {
+      await reply(outputs.join("\n"));
+    }
+    return true;
+  }
+
+  private async appendPendingProposals(job: Job, answer: string): Promise<string> {
+    if (!this.deps.home) return answer;
+    const currentAgentId =
+      this.deps.state.job(job.messageId)?.agentId ?? this.resolveKnownAgentId(job.conversationKey);
+    if (!currentAgentId) return answer;
+    const pending = await readPendingProposalsForAgent(this.deps.home, currentAgentId).catch(() => []);
+    const section = formatPendingProposalsSection(pending);
+    return section ? `${answer.trimEnd()}\n\n${section}` : answer;
+  }
+
+  async pollBotRoutines(): Promise<void> {
+    if (!this.deps.dataDir || !this.deps.pluginRpc || this.routinePollInFlight || this.deps.signal?.aborted) {
+      return;
+    }
+    this.routinePollInFlight = true;
+    try {
+      await pollCompletedBotRoutines({
+        config: this.deps.config(),
+        state: this.deps.state,
+        dataDir: this.deps.dataDir,
+        pluginRpc: this.deps.pluginRpc,
+        daemon: () => this.deps.daemon(),
+        log: this.deps.log,
+        deliverText: async ({ chatId, threadId, text }) => {
+          const adapter = this.deps.adapter();
+          const chunks = splitChunks(text, adapter.capabilities.maxChunkChars);
+          for (const chunk of chunks) {
+            const sent = await adapter.sendText({ chatId, threadId, text: chunk });
+            if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
+          }
+        },
+      });
+    } finally {
+      this.routinePollInFlight = false;
+    }
   }
 }
 

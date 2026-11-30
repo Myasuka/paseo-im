@@ -28,6 +28,7 @@ export function localTarget(listen: string): { url: string; socketPath?: string 
 export interface DaemonConnection {
   api: PaseoApi;
   serverId: string | null;
+  invokePluginRpc<T = unknown>(pluginId: string, method: string, input: unknown): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -88,6 +89,8 @@ export async function connectLocalDaemon(home: string): Promise<DaemonConnection
   return {
     api: createPaseoApi(client),
     serverId: lock.serverId ?? null,
+    invokePluginRpc: <T = unknown>(pluginId: string, method: string, input: unknown) =>
+      client.invokePluginRpc(pluginId, method, input) as Promise<T>,
     close: async () => {
       await client.close();
     },

@@ -172,6 +172,15 @@ export class Manager {
     return this.daemonPromise;
   }
 
+  /** Call a sibling plugin RPC via the local Paseo daemon connection. */
+  async invokePluginRpc<T = unknown>(pluginId: string, method: string, input: unknown): Promise<T> {
+    await this.daemon();
+    if (!this.daemonConnection) {
+      throw new UserFacingError("本地 Paseo daemon 连接未建立，无法调用插件 RPC。");
+    }
+    return this.daemonConnection.invokePluginRpc<T>(pluginId, method, input);
+  }
+
   /** Single-shot non-blocking daemon probe used by status views (`list()`). */
   private async tryDaemonApi(): Promise<PaseoApi | null> {
     if (this.injectedDaemon) {
@@ -573,13 +582,16 @@ export class Manager {
         log: (level, message) =>
           console[level === "info" ? "log" : level](`[paseo-im ${connection.channel}/${connection.name}] ${message}`),
         contractTargets: () => this.botsContract.all,
+        home: this.home || process.env.PASEO_HOME || undefined,
+        dataDir: connDir,
+        pluginRpc: (pluginId, method, input) => this.invokePluginRpc(pluginId, method, input),
         tryOwnerPairing: (senderId, chatId, code) =>
           applyOwnerPairing({ book: this.pairingBook, state, connectionId: connection.id, senderId, chatId, code }),
       },
       new Router(() => this.daemon(), this.makeLogger(connection), () => this.botsContract.all),
     );
-    // P2b 第一步：outbox 单向通知轮询（bots+ 写、本桥投递 ownerPairing；30s；signal 随连接中止清理）。
-    bridge.startOutboxPolling();
+    // outbox 轮询与 paseo-bots 定时巡检结果投递（15s；signal 随连接中止清理）。
+    bridge.startOutboxPolling(15_000);
     const context: AdapterContext = {
       connectionId: connection.id,
       config: connection,

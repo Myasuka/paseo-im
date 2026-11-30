@@ -1,0 +1,592 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { PaseoApi } from "@getpaseo/client";
+import { Bridge, type BridgeDeps } from "../server/bridge.ts";
+import {
+  applyBotProposalDecisionViaRpc,
+  parseBotProposalCommand,
+  parseStopCommand,
+  pollCompletedBotRoutines,
+  type BotProposal,
+  type BotSettingsValues,
+  type PluginRpcCaller,
+} from "../server/paseo-bots-bridge.ts";
+import { AgentQueue } from "../server/queue.ts";
+import { Router } from "../server/routing.ts";
+import { StateStore } from "../server/state-store.ts";
+import type { ChannelAdapter } from "../server/channels/types.ts";
+import { connectionSchema, emptyPolicy, type Connection, type Target } from "../shared/config.ts";
+import type { NormalizedMessage, OutboundText, SendResult } from "../shared/model.ts";
+import { imSettings } from "../shared/settings.ts";
+
+const CONNECTION_ID = "00000000-0000-4000-8000-000000000099";
+
+function makeConnection(bindings: Record<string, Target> = {}, target: Target | null = null): Connection {
+  return connectionSchema.parse({
+    id: CONNECTION_ID,
+    channel: "feishu",
+    name: "测试机器人",
+    appId: "app-test-1",
+    enabled: true,
+    target,
+    groupTarget: null,
+    policy: {
+      ...emptyPolicy(),
+      groupAdmission: "everyone",
+      groupUsers: "everyone",
+      directMessages: "everyone",
+    },
+    bindings,
+    revision: 0,
+  }) as Connection;
+}
+
+function makeMessage(overrides: Partial<NormalizedMessage> = {}): NormalizedMessage {
+  return {
+    channel: "feishu",
+    connectionId: CONNECTION_ID,
+    kind: "group",
+    chatId: "chat-group-1",
+    senderId: "sender-1",
+    messageId: `msg-${Math.random().toString(36).slice(2, 8)}`,
+    timestamp: Date.now(),
+    text: "你好",
+    trigger: { mention: true, replyToBot: false, command: false },
+    ...overrides,
+  };
+}
+
+function makeAdapter(sent: OutboundText[]): ChannelAdapter {
+  return {
+    channel: "feishu",
+    capabilities: {
+      progress: "none",
+      markdown: "custom",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: true,
+    },
+    async sendText(outbound: OutboundText): Promise<SendResult> {
+      sent.push(outbound);
+      return { messageId: `out-${sent.length}` };
+    },
+    async start() {},
+    async stop() {},
+  };
+}
+
+test("parseBotProposalCommand 与 parseStopCommand 精准识别控制指令", () => {
+  assert.deepEqual(parseBotProposalCommand("确认"), { action: "accept", ids: [], all: false, bare: true });
+  assert.deepEqual(parseBotProposalCommand("确认 p-5d403fd20c"), {
+    action: "accept",
+    ids: ["p-5d403fd20c"],
+    all: false,
+    bare: false,
+  });
+  assert.deepEqual(parseBotProposalCommand("拒绝 p-5d403fd20c, p-cc36a69d3f"), {
+    action: "dismiss",
+    ids: ["p-5d403fd20c", "p-cc36a69d3f"],
+    all: false,
+    bare: false,
+  });
+  assert.deepEqual(parseBotProposalCommand("全部确认"), { action: "accept", ids: [], all: true, bare: false });
+  assert.equal(parseBotProposalCommand("请帮我确认一下原因"), null);
+
+  assert.deepEqual(parseStopCommand("/stop"), { kind: "slash" });
+  assert.deepEqual(parseStopCommand("/cancel"), { kind: "slash" });
+  assert.deepEqual(parseStopCommand("撤销刚才的工作，推送错误了"), { kind: "natural" });
+  assert.deepEqual(parseStopCommand("停止当前任务"), { kind: "natural" });
+  assert.equal(parseStopCommand("请停止容器并返回状态"), null);
+});
+
+test("Bridge 在飞书回复确认提案并追加待确认提示，空提案时不误拦普通消息", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-bots-bridge-"));
+  const dataDir = join(home, "conn-data");
+  await mkdir(join(home, "plugin-data", "paseo-bots"), { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const agentId = "agent-bot-group-1";
+  const proposals: Record<string, BotProposal> = {
+    "p-demo01": {
+      id: "p-demo01",
+      botId: "bot-demo",
+      agentId,
+      status: "pending",
+      createdAt: "2026-11-30T12:00:00.000Z",
+      resolvedAt: null,
+      kind: "routine",
+      data: {
+        name: "过渡段巡检",
+        prompt: "run check",
+        schedule: { kind: "once", at: "2026-11-30T16:48:00.000Z" },
+        resultsChatId: agentId,
+      },
+    },
+  };
+  const writeProposalsFile = async () => {
+    await writeFile(
+      join(home, "plugin-data", "paseo-bots", "proposals.json"),
+      JSON.stringify({ proposals: Object.values(proposals) }),
+      "utf8",
+    );
+  };
+  await writeProposalsFile();
+
+  let botsValues: BotSettingsValues = {
+    bots: [{ id: "bot-demo", name: "测试Bot", routines: [], updatedAt: "2026-11-30T11:00:00.000Z" }],
+    proposalDecisions: [],
+  };
+  let revision = "rev-1";
+  let conflictOnce = true;
+  const rpcCalls: string[] = [];
+
+  const pluginRpc = (async (pluginId: string, method: string, input: unknown) => {
+    assert.equal(pluginId, "paseo-bots");
+    rpcCalls.push(method);
+    if (method === "settings.bots.read") {
+      return { status: "ready", revision, values: botsValues };
+    }
+    if (method === "bots.proposals.prepare") {
+      const { id } = input as { id: string };
+      return { proposal: proposals[id], skill: null, expiredReceiptIds: [] };
+    }
+    if (method === "settings.bots.write") {
+      if (conflictOnce) {
+        conflictOnce = false;
+        return { status: "conflict" };
+      }
+      const { values } = input as { revision: string; values: BotSettingsValues };
+      botsValues = values;
+      revision = "rev-2";
+      return { status: "saved" };
+    }
+    if (method === "bots.proposals.accept") {
+      const { id } = input as { id: string };
+      proposals[id] = { ...proposals[id]!, status: "accepted", resolvedAt: "2026-11-30T12:05:00.000Z" };
+      await writeProposalsFile();
+      return { proposal: proposals[id] };
+    }
+    if (method === "bots.routines.status") {
+      return { scheduler: true, timeZone: "UTC", error: null, routines: {} };
+    }
+    throw new Error(`unexpected rpc ${method}`);
+  }) as PluginRpcCaller;
+
+  const sent: OutboundText[] = [];
+  const sendsToAgent: string[] = [];
+  const state = new StateStore(CONNECTION_ID, dataDir);
+  await state.load();
+  const queue = new AgentQueue();
+  const config = makeConnection({ "group:chat-group-1": { kind: "agent", agentId, sharedHistory: true } });
+
+  const api = {
+    agents: {
+      ref: () => ({
+        async refresh() {
+          return {
+            agent: {
+              id: agentId,
+              status: "idle",
+              archivedAt: null,
+              workspaceId: "wks-1",
+              cwd: "/tmp",
+              labels: { "paseo-bots.bot": "bot-demo" },
+              pendingPermissions: [],
+            },
+          };
+        },
+        async send(text: string) {
+          sendsToAgent.push(text);
+        },
+        waitForFinish: async () => ({ status: "idle", final: null, error: null, lastMessage: "已生成定时巡检提案。" }),
+        timeline: { refetch: async () => ({ epoch: "e1", entries: [], error: null }) },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => config,
+      adapter: () => makeAdapter(sent),
+      state,
+      queue,
+      daemon: async () => api,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track() {}, resolve() {} },
+      signal: new AbortController().signal,
+      log() {},
+      home,
+      dataDir,
+      pluginRpc,
+    },
+    new Router(async () => api),
+  );
+
+  // 1) 普通对话回答时应自动在末尾附带待确认提案摘要与确认提示
+  await bridge.handle(makeMessage({ messageId: "m-ask", text: "安排今晚巡检" }));
+  await queue.idle();
+  assert.equal(sendsToAgent.length, 1);
+  assert.match(sent.at(-1)!.text, /p-demo01/);
+  assert.match(sent.at(-1)!.text, /在群里直接回复 \*\*确认\*\*/);
+
+  // 2) 直接回复「确认」应通过 CAS RPC 写入并激活 routine（包含一次冲突重试）
+  await bridge.handle(makeMessage({ messageId: "m-confirm", text: "确认" }));
+  await queue.idle();
+  assert.equal(sendsToAgent.length, 1);
+  assert.equal(proposals["p-demo01"]!.status, "accepted");
+  assert.equal(botsValues.bots[0]!.routines!.length, 1);
+  assert.equal(botsValues.bots[0]!.routines![0]!.resultsChatId, agentId);
+  assert.match(sent.at(-1)!.text, /已为 \*\*测试Bot\*\* 启用定时任务/);
+  assert.ok(rpcCalls.filter((m) => m === "settings.bots.write").length === 2);
+
+  // 3) 提案已全部处理后，再发「确认」不拦截，正常透传给 Agent
+  await bridge.handle(makeMessage({ messageId: "m-normal", text: "确认" }));
+  await queue.idle();
+  assert.equal(sendsToAgent.length, 2);
+
+  await state.drain();
+  await rm(home, { recursive: true, force: true });
+});
+
+test("多提案时裸回复确认会提示明确 ID，支持全部确认与拒绝", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-bots-multi-"));
+  const dataDir = join(home, "conn-data");
+  await mkdir(join(home, "plugin-data", "paseo-bots"), { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const agentId = "agent-bot-multi";
+  const proposals: Record<string, BotProposal> = {
+    "p-aa01": {
+      id: "p-aa01",
+      botId: "bot-demo",
+      agentId,
+      status: "pending",
+      createdAt: "2026-11-30T12:00:00.000Z",
+      resolvedAt: null,
+      kind: "routine",
+      data: { name: "任务A", prompt: "a", schedule: { kind: "once", at: "2026-11-30T16:48:00.000Z" } },
+    },
+    "p-bb02": {
+      id: "p-bb02",
+      botId: "bot-demo",
+      agentId,
+      status: "pending",
+      createdAt: "2026-11-30T12:01:00.000Z",
+      resolvedAt: null,
+      kind: "routine",
+      data: { name: "任务B", prompt: "b", schedule: { kind: "once", at: "2026-11-30T17:00:00.000Z" } },
+    },
+  };
+  await writeFile(
+    join(home, "plugin-data", "paseo-bots", "proposals.json"),
+    JSON.stringify({ proposals: Object.values(proposals) }),
+    "utf8",
+  );
+
+  let botsValues: BotSettingsValues = { bots: [{ id: "bot-demo", name: "测试Bot", routines: [] }], proposalDecisions: [] };
+  const pluginRpc = (async (_pluginId: string, method: string, input: unknown) => {
+    if (method === "settings.bots.read") return { status: "ready", revision: "r1", values: botsValues };
+    if (method === "bots.proposals.prepare") {
+      return { proposal: proposals[(input as { id: string }).id], skill: null, expiredReceiptIds: [] };
+    }
+    if (method === "settings.bots.write") {
+      botsValues = (input as { values: BotSettingsValues }).values;
+      return { status: "saved" };
+    }
+    if (method === "bots.proposals.accept" || method === "bots.proposals.dismiss") {
+      const id = (input as { id: string }).id;
+      proposals[id] = { ...proposals[id]!, status: method.endsWith("accept") ? "accepted" : "dismissed" };
+      await writeFile(
+    join(home, "plugin-data", "paseo-bots", "proposals.json"),
+    JSON.stringify({ proposals: Object.values(proposals) }),
+    "utf8",
+  );
+      return { proposal: proposals[id] };
+    }
+    return {};
+  }) as PluginRpcCaller;
+
+  const sent: OutboundText[] = [];
+  const state = new StateStore(CONNECTION_ID, dataDir);
+  await state.load();
+  const config = makeConnection({ "group:chat-multi": { kind: "agent", agentId, sharedHistory: true } });
+  const api = {
+    agents: {
+      ref: () => ({
+        async refresh() {
+          return { agent: { id: agentId, status: "idle", archivedAt: null, labels: { "paseo-bots.bot": "bot-demo" } } };
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => config,
+      adapter: () => makeAdapter(sent),
+      state,
+      queue: new AgentQueue(),
+      daemon: async () => api,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track() {}, resolve() {} },
+      signal: new AbortController().signal,
+      log() {},
+      home,
+      dataDir,
+      pluginRpc,
+    },
+    new Router(async () => api),
+  );
+
+  await bridge.handle(makeMessage({ chatId: "chat-multi", messageId: "m1", text: "确认" }));
+  assert.match(sent.at(-1)!.text, /当前有 2 个待确认提案/);
+  assert.equal(proposals["p-aa01"]!.status, "pending");
+
+  const dismissRes = await applyBotProposalDecisionViaRpc({ pluginRpc, proposalId: "p-bb02", action: "dismiss" });
+  assert.equal(dismissRes.status, "dismissed");
+  assert.equal(proposals["p-bb02"]!.status, "dismissed");
+
+  await bridge.handle(makeMessage({ chatId: "chat-multi", messageId: "m2", text: "全部确认" }));
+  assert.equal(proposals["p-aa01"]!.status, "accepted");
+  assert.equal(botsValues.bots[0]!.routines!.length, 1);
+
+  await state.drain();
+  await rm(home, { recursive: true, force: true });
+});
+
+test("pollCompletedBotRoutines 首次建立基线不补发历史，后续完成仅投递绑定群聊一次", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-bots-routines-"));
+  const state = new StateStore(CONNECTION_ID, dataDir);
+  await state.load();
+  const targetAgentId = "agent-boss-group";
+  await state.mutate((draft) => {
+    draft.conversations["group:oc_demo_group"] = {
+      title: null,
+      agentId: targetAgentId,
+      workspaceId: "wks-1",
+      updatedAt: Date.now(),
+    };
+  });
+
+  const routinesStatus: Record<string, { lastRunAt: string | null; runs: unknown[] }> = {
+    "r-1": {
+      lastRunAt: "2026-11-30T12:00:00.000Z",
+      runs: [
+        {
+          id: "run-old",
+          trigger: "schedule",
+          scheduledFor: "2026-11-30T11:50:00.000Z",
+          startedAt: "2026-11-30T11:50:00.000Z",
+          endedAt: "2026-11-30T11:51:00.000Z",
+          status: "succeeded",
+          agentId: "run-chat-old",
+          output: "old summary",
+          error: null,
+        },
+      ],
+    },
+  };
+
+  const pluginRpc = (async (_plugin: string, method: string) => {
+    if (method === "settings.bots.read") {
+      return {
+        status: "ready",
+        revision: "rev-1",
+        values: {
+          bots: [
+            {
+              id: "bot-boss",
+              name: "老板需求",
+              routines: [
+                {
+                  id: "r-1",
+                  name: "夜间巡检",
+                  prompt: "check",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-11-30T16:48:00.000Z" },
+                  resultsChatId: targetAgentId,
+                  createdAt: "2026-11-30T11:00:00.000Z",
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (method === "bots.routines.status") {
+      return { scheduler: true, timeZone: "UTC", error: null, routines: routinesStatus };
+    }
+    return {};
+  }) as PluginRpcCaller;
+
+  const api = {
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({
+            epoch: "e1",
+            entries: [{ item: { type: "assistant_message", text: "🟢 全 7 分片稳态正常（完整输出）" } }],
+          }),
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const delivered: { chatId: string; text: string }[] = [];
+  const config = makeConnection({ "group:oc_demo_group": { kind: "agent", agentId: targetAgentId, sharedHistory: true } });
+
+  // First run seeds baseline without spamming historical runs.
+  const firstCount = await pollCompletedBotRoutines({
+    config,
+    state,
+    dataDir,
+    pluginRpc,
+    daemon: async () => api,
+    deliverText: async (t) => {
+      delivered.push({ chatId: t.chatId, text: t.text });
+    },
+    log() {},
+  });
+  assert.equal(firstCount, 0);
+  assert.equal(delivered.length, 0);
+
+  // Add a newly completed run -> should deliver once using full timeline text.
+  routinesStatus["r-1"]!.runs.push({
+    id: "run-new-1",
+    trigger: "schedule",
+    scheduledFor: "2026-11-30T16:48:00.000Z",
+    startedAt: "2026-11-30T16:48:01.000Z",
+    endedAt: "2026-11-30T16:48:35.000Z",
+    status: "succeeded",
+    agentId: "run-chat-1",
+    output: "truncated",
+    error: null,
+  });
+
+  const secondCount = await pollCompletedBotRoutines({
+    config,
+    state,
+    dataDir,
+    pluginRpc,
+    daemon: async () => api,
+    deliverText: async (t) => {
+      delivered.push({ chatId: t.chatId, text: t.text });
+    },
+    log() {},
+  });
+  assert.equal(secondCount, 1);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0]!.chatId, "oc_demo_group");
+  assert.match(delivered[0]!.text, /全 7 分片稳态正常（完整输出）/);
+
+  // Re-poll should deduplicate.
+  const thirdCount = await pollCompletedBotRoutines({
+    config,
+    state,
+    dataDir,
+    pluginRpc,
+    daemon: async () => api,
+    deliverText: async (t) => {
+      delivered.push({ chatId: t.chatId, text: t.text });
+    },
+    log() {},
+  });
+  assert.equal(thirdCount, 0);
+  assert.equal(delivered.length, 1);
+
+  await state.drain();
+  await rm(dataDir, { recursive: true, force: true });
+});
+
+test("在途打断指令绕过排队直接 reload Agent，空闲时自然语言不误拦", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-bots-stop-"));
+  const state = new StateStore(CONNECTION_ID, dataDir);
+  await state.load();
+  const sent: OutboundText[] = [];
+  const sendsToAgent: string[] = [];
+  let reloaded = 0;
+  let agentStatus = "idle";
+  let releaseWait: (() => void) | null = null;
+
+  const api = {
+    agents: {
+      ref: () => ({
+        async refresh() {
+          return {
+            agent: {
+              id: "agent-stop",
+              status: agentStatus,
+              archivedAt: null,
+              workspaceId: "wks-1",
+              cwd: "/tmp",
+              pendingPermissions: [],
+            },
+          };
+        },
+        async reload() {
+          reloaded += 1;
+          agentStatus = "idle";
+          releaseWait?.();
+        },
+        async send(text: string) {
+          sendsToAgent.push(text);
+          agentStatus = "running";
+        },
+        waitForFinish: () =>
+          new Promise((resolve) => {
+            releaseWait = () => resolve({ status: "canceled", final: null, error: null, lastMessage: null });
+          }),
+        timeline: { refetch: async () => ({ epoch: "e1", entries: [], error: null }) },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const queue = new AgentQueue();
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => makeConnection({ "group:chat-stop": { kind: "agent", agentId: "agent-stop", sharedHistory: true } }),
+      adapter: () => makeAdapter(sent),
+      state,
+      queue,
+      daemon: async () => api,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track() {}, resolve() {} },
+      signal: new AbortController().signal,
+      log() {},
+    },
+    new Router(async () => api),
+  );
+
+  // Idle: /stop responds directly; natural language passes through to agent.
+  await bridge.handle(makeMessage({ chatId: "chat-stop", messageId: "m-slash-idle", text: "/stop" }));
+  assert.match(sent.at(-1)!.text, /当前没有正在进行的任务/);
+  assert.equal(reloaded, 0);
+
+  // Start a long-running turn (waitForFinish stays pending until reload()).
+  await bridge.handle(makeMessage({ chatId: "chat-stop", messageId: "m-long", text: "运行长任务" }));
+  for (let i = 0; i < 30 && agentStatus !== "running"; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(agentStatus, "running");
+
+  // Natural cancel while active interrupts immediately instead of queuing.
+  await bridge.handle(makeMessage({ chatId: "chat-stop", messageId: "m-cancel", text: "撤销刚才的工作，推送错误了" }));
+  await queue.idle();
+
+  assert.equal(reloaded, 1);
+  assert.equal(sendsToAgent.length, 1);
+  assert.ok(sent.some((m) => m.text.includes("已中断当前正在执行的任务")));
+  assert.ok(!sent.some((m) => m.text.includes("任务未能完成")));
+
+  await state.drain();
+  await rm(dataDir, { recursive: true, force: true });
+});
