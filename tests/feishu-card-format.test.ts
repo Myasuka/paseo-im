@@ -233,3 +233,22 @@ test("looksLikeFeishuMarkdown：准确区分 Markdown 与普通纯文本长串",
   assert.equal(looksLikeFeishuMarkdown("a".repeat(9000)), false);
   assert.equal(looksLikeFeishuMarkdown("字".repeat(6000)), false);
 });
+
+test("Card 2.0 column 节点不包含 im/v1/messages 拒绝的 corner_radius 属性", () => {
+  const hasColumnCornerRadius = (node: unknown): boolean => {
+    if (!node || typeof node !== "object") return false;
+    if (Array.isArray(node)) return node.some(hasColumnCornerRadius);
+    const rec = node as Record<string, unknown>;
+    if (rec.tag === "column" && "corner_radius" in rec) return true;
+    return Object.values(rec).some(hasColumnCornerRadius);
+  };
+
+  assert.equal(hasColumnCornerRadius(buildAnswerCard("## 分区\n内容", { connectionName: "飞书 · 测试" })), false);
+  assert.equal(
+    hasColumnCornerRadius(
+      buildProgressCard({ elapsedSeconds: 3, activeLabel: "执行中", steps: [{ id: "1", label: "读取", status: "done" }] }),
+    ),
+    false,
+  );
+  assert.equal(hasColumnCornerRadius(buildAbandonCard("中止")), false);
+});

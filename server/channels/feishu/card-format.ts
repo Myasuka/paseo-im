@@ -326,7 +326,6 @@ function sectionColumnSet(
         width: "weighted",
         weight: 1,
         background_style: backgroundStyle,
-        corner_radius: "8px",
         padding: "10px 12px 10px 12px",
         vertical_spacing: "4px",
         elements,
