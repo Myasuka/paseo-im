@@ -8,7 +8,7 @@
 
 [English](./README.en.md)
 
-参考实现：[dsh-im](https://github.com/xmanrui/dsh-im)（渠道协议事实来源，MIT）与 [paseo-telegram](https://github.com/Daaaaave/paseo-telegram)（插件组织形式模板，MIT）。
+基于 [ClarePhang/paseo-im](https://github.com/ClarePhang/paseo-im)（MIT）派生维护；参考实现：[dsh-im](https://github.com/xmanrui/dsh-im)（渠道协议事实来源，MIT）与 [paseo-telegram](https://github.com/Daaaaave/paseo-telegram)（插件组织形式模板，MIT）。
 
 ## 实机状态
 

@@ -7,12 +7,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ClarePhang/paseo-im.git"
+    "url": "git+https://github.com/Myasuka/paseo-im.git"
   },
   "bugs": {
-    "url": "https://github.com/ClarePhang/paseo-im/issues"
+    "url": "https://github.com/Myasuka/paseo-im/issues"
   },
-  "homepage": "https://github.com/ClarePhang/paseo-im#readme",
+  "homepage": "https://github.com/Myasuka/paseo-im#readme",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
     "test": "node --experimental-strip-types --test tests/*.test.ts tests/**/*.test.ts && node scripts/check-redaction.mjs && node scripts/check-docs-links.mjs",

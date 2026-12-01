@@ -8,7 +8,7 @@ Connect 12 IM channels to Paseo agents: Feishu (Lark), WeChat, DingTalk, WeCom (
 
 [中文文档](./README.md)
 
-Reference implementations: [dsh-im](https://github.com/xmanrui/dsh-im) (channel protocol facts, MIT) and [paseo-telegram](https://github.com/Daaaaave/paseo-telegram) (plugin layout template, MIT).
+Forked from [ClarePhang/paseo-im](https://github.com/ClarePhang/paseo-im) (MIT); reference implementations: [dsh-im](https://github.com/xmanrui/dsh-im) (channel protocol facts, MIT) and [paseo-telegram](https://github.com/Daaaaave/paseo-telegram) (plugin layout template, MIT).
 
 ## Live channel status
 
