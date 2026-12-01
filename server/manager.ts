@@ -709,6 +709,14 @@ export class Manager {
     }
   }
 
+  async onAgentTurnAfter(agentId: string, turnId: string | null, outcome: { kind: string }): Promise<void> {
+    if (!turnId || outcome.kind !== "completed") return;
+    for (const [id, entry] of this.active.entries()) {
+      if (!this.ready.has(id)) continue;
+      await entry.bridge.onAutonomousTurnCompleted(agentId, turnId).catch(() => {});
+    }
+  }
+
   private async inspectConnectionTargets(
     connection: Connection,
     api: PaseoApi,

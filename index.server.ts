@@ -46,10 +46,14 @@ export default function contribute(server: PluginServerContext) {
   const removePermissionHook = server.addHook("agent.permission.after", async ({ agent, requestId }) => {
     await manager.onPermissionResolved(agent.id, requestId).catch(() => {});
   });
+  const removeTurnAfterHook = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
+    await manager.onAgentTurnAfter(agent.id, turnId, outcome).catch(() => {});
+  });
 
   manager.start();
   return () => {
     removePermissionHook();
+    removeTurnAfterHook();
     void manager.stop();
   };
 }

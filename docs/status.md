@@ -19,6 +19,7 @@
 行为语义更新（运行中旁路与飞书话题群）：
 - **运行中 Hint / Steer 旁路**：同一会话有正在运行的任务时，普通补充消息或 `/hint`、`/steer`、`补充：`、`提示：`、`纠偏：` 直接通过 `activeTurnBehavior: "steer"` 注入当前回合并秒回 `👌`；需要串行排队时可使用 `/queue`、`排队：` 或 `下一题：` 前缀（打 `⏳` 后入 `AgentQueue`）；pending `question` 澄清表单的回复仍优先走 `respondToQuestion`。
 - **飞书话题群全链路（`threads: true`）**：入站消息支持按 `thread_id` 自动摘录前序话题讨论并注入上下文；流式进度卡片与超长分片回退走 `reply` + `reply_in_thread: true`；定时巡检结果支持直接配置 `group:<chatId>`（群内新开独立话题）或 `group:<chatId>:<threadId>`（解析话题首帖跟帖进楼）。
+- **自发回调 / Heartbeat 回推**：绑定 IM 会话的 Agent 在子 Agent 回调或 Heartbeat 唤醒完成自发回合（`agent.turn.after`）时，经触发源白名单校验、在途 Job 互斥与 F23 敏感词检测后自动推回对应 IM 会话/话题，并按 `turn:<turnId>` 幂等去重。
 
 ## 2. 缺陷修复索引（实机调试全记录，按主题）
 

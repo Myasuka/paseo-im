@@ -823,6 +823,7 @@ test("deliver：秒回 ⏳ 表情，成功时移除 ⏳ 并添加 ✅；失败�
   assert.match(abandons[0] ?? "", /执行报错/);
   assert.equal(unsubscribed, true);
 
+  await state.drain();
   await rm(root, { recursive: true, force: true });
   deferred.stop();
 });
@@ -1087,6 +1088,7 @@ test("rerunQueued：同步占住会话队头，等待 adapter 就绪后再派发
   assert.equal(state.job("m-fail-ready")?.failure, null);
   assert.equal(state.job("m-fail-ready")?.delivery, null);
 
+  await state.drain();
   await rm(root, { recursive: true, force: true });
   deferred.stop();
 });
@@ -1617,4 +1619,317 @@ test("话题群上下文与进度回帖：threadId 透传 replyToId 给 streamSt
   await state.drain();
   await rm(root, { recursive: true, force: true });
   deferred.stop();
+});
+
+test("onAutonomousTurnCompleted：子 Agent 回调与 Heartbeat 自发回合自动回推绑定飞书话题，支持 limit:60、跨回合过滤与幂等去重", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-auto-turn-"));
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  await state.mutate((draft) => {
+    draft.conversations["group:oc_chat_old"] = {
+      title: null,
+      agentId: AGENT_ID,
+      workspaceId: "ws-1",
+      updatedAt: 1_000,
+    };
+    draft.conversations["group:oc_chat_1:omt_thread_1"] = {
+      title: null,
+      agentId: AGENT_ID,
+      workspaceId: "ws-1",
+      updatedAt: 2_000,
+    };
+  });
+
+  const sent: OutboundText[] = [];
+  const ownRemembered: string[] = [];
+  const refetchCalls: unknown[] = [];
+  let timelineEntries: unknown[] = [];
+
+  const adapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "stream",
+      markdown: "native",
+      uploadImage: true,
+      uploadFile: true,
+      reactions: true,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: true,
+    },
+    async start() {},
+    async stop() {},
+    async sendText(outbound) {
+      sent.push(outbound);
+      return { messageId: `om_auto_${sent.length}` };
+    },
+    rememberOwnMessage(id) {
+      ownRemembered.push(id);
+    },
+  };
+
+  const handle = {
+    id: AGENT_ID,
+    timeline: {
+      refetch: async (opts: unknown) => {
+        refetchCalls.push(opts);
+        return { epoch: "e1", entries: timelineEntries, error: null };
+      },
+    },
+  };
+
+  const cfg = connectionSchema.parse({
+    id: CONNECTION_ID,
+    channel: "feishu",
+    name: "飞书",
+    enabled: true,
+    target: null,
+    bindings: {
+      "group:oc_chat_binding:omt_bind_1": { kind: "agent", agentId: "agent-bind-only", sharedHistory: true },
+    },
+    policy: emptyPolicy(),
+    revision: 0,
+    appId: "cli_test_1",
+  }) as Connection;
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => cfg,
+      adapter: () => adapter,
+      state,
+      queue: new AgentQueue(),
+      daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track() {}, resolve() {} },
+      signal: new AbortController().signal,
+      log: () => {},
+    },
+    new Router(async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi),
+  );
+
+  // 1) 紧随其后已开启新回合时，limit:60 仍可找到刚结束的 turn-subagent 并取最后一条 assistant_message
+  timelineEntries = [
+    {
+      turnId: "turn-subagent",
+      seqEnd: 10,
+      item: { type: "tool_call", callId: "paseo-agent-message:cb-1", name: "agent_message", status: "completed", detail: { type: "unknown", input: {}, output: {} } },
+    },
+    {
+      turnId: "turn-subagent",
+      seqEnd: 11,
+      item: { type: "assistant_message", text: "中间草稿" },
+    },
+    {
+      turnId: "turn-subagent",
+      seqEnd: 12,
+      item: { type: "assistant_message", text: "后台子 Agent 已完成全部检查，结论：一切正常。" },
+    },
+    // 紧邻的下一回合（模拟新回合占用尾部多个条目）
+    { turnId: "turn-newer", seqEnd: 13, item: { type: "user_message", text: "后续新任务" } },
+    { turnId: "turn-newer", seqEnd: 14, item: { type: "reasoning", text: "思考中" } },
+    { turnId: "turn-newer", seqEnd: 15, item: { type: "assistant_message", text: "不应发送的下一回合文本" } },
+  ];
+
+  // 并发触发两次同一 turnId，仅应推送一次
+  await Promise.all([
+    bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-subagent"),
+    bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-subagent"),
+  ]);
+  assert.equal(refetchCalls.length, 1);
+  assert.deepEqual(refetchCalls[0], { direction: "tail", limit: 60, wholeTurns: true });
+  assert.deepEqual(sent, [
+    {
+      chatId: "oc_chat_1",
+      threadId: "omt_thread_1",
+      text: "后台子 Agent 已完成全部检查，结论：一切正常。",
+    },
+  ]);
+  assert.deepEqual(ownRemembered, ["om_auto_1"]);
+  assert.equal(state.hasSeen("turn:turn-subagent"), true);
+
+  // 再次重复调用不重发
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-subagent");
+  assert.equal(sent.length, 1);
+
+  // 2) <paseo-system kind="heartbeat"> 与仅在 config.bindings 记录的 Agent 同样自动推送
+  timelineEntries = [
+    {
+      turnId: "turn-hb-1",
+      seqEnd: 20,
+      item: { type: "user_message", text: '<paseo-system kind="heartbeat">\n检查告警\n</paseo-system>' },
+    },
+    {
+      turnId: "turn-hb-1",
+      seqEnd: 21,
+      item: { type: "assistant_message", text: "巡检 Heartbeat：无异常。" },
+    },
+  ];
+  await bridge.onAutonomousTurnCompleted("agent-bind-only", "turn-hb-1");
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], {
+    chatId: "oc_chat_binding",
+    threadId: "omt_bind_1",
+    text: "巡检 Heartbeat：无异常。",
+  });
+
+  // 3) 带有 running Hint 补充 + <paseo-system kind="agent-notification"> 的混合回调回合允许外推
+  timelineEntries = [
+    {
+      turnId: "turn-notif-steer",
+      seqEnd: 30,
+      item: { type: "user_message", text: '<paseo-system kind="agent-notification">子任务完成</paseo-system>' },
+    },
+    {
+      turnId: "turn-notif-steer",
+      seqEnd: 31,
+      item: { type: "user_message", text: "[来自 feishu 的运行中补充提示（Hint） · 发送者 user-1]\n顺便加上耗时" },
+    },
+    {
+      turnId: "turn-notif-steer",
+      seqEnd: 32,
+      item: { type: "assistant_message", text: "回调通知汇总（耗时 12s）。" },
+    },
+  ];
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-notif-steer");
+  assert.equal(sent.length, 3);
+
+  await state.drain();
+  await rm(root, { recursive: true, force: true });
+});
+
+test("onAutonomousTurnCompleted 安全边界：排除在途 Job、普通 IM 入站、桌面端手工私聊，以及 F23 敏感词拦截", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-auto-guard-"));
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  await state.mutate((draft) => {
+    draft.conversations["group:oc_chat_guard:omt_guard_1"] = {
+      title: null,
+      agentId: AGENT_ID,
+      workspaceId: "ws-1",
+      updatedAt: 5_000,
+    };
+  });
+
+  const sent: OutboundText[] = [];
+  const logs: string[] = [];
+  let timelineEntries: unknown[] = [];
+
+  const adapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "none",
+      markdown: "native",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: true,
+    },
+    async start() {},
+    async stop() {},
+    async sendText(outbound) {
+      sent.push(outbound);
+      return { messageId: `om_guard_${sent.length}` };
+    },
+  };
+
+  const handle = {
+    id: AGENT_ID,
+    timeline: {
+      refetch: async () => ({ epoch: "e1", entries: timelineEntries, error: null }),
+    },
+  };
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => connection(null),
+      adapter: () => adapter,
+      state,
+      queue: new AgentQueue(),
+      daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track() {}, resolve() {} },
+      signal: new AbortController().signal,
+      log: (level, message) => logs.push(`${level}: ${message}`),
+      contractTargets: () => [
+        { id: "target-guard", agentId: AGENT_ID, sensitiveCheck: true, patterns: ["SECRET_LEAK_TOKEN"] },
+      ],
+    },
+    new Router(async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi),
+  );
+
+  // 1) Paseo 桌面端普通手工对话（无 <paseo-system> 且无 agentMessage / paseo- tool_call）绝不外发
+  timelineEntries = [
+    { turnId: "turn-desktop", seqEnd: 1, item: { type: "user_message", text: "桌面端人工调试问题" } },
+    { turnId: "turn-desktop", seqEnd: 2, item: { type: "assistant_message", text: "桌面端调试答复" } },
+  ];
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-desktop");
+  assert.equal(sent.length, 0);
+
+  // 2) 普通 IM 入站回合（带 paseo-im: 或 [来自 ... 的消息）绝不重复推送
+  timelineEntries = [
+    {
+      turnId: "turn-im-inbound",
+      seqEnd: 3,
+      item: { type: "user_message", messageId: "paseo-im:msg-1", text: "[来自 feishu 的消息 · 发送者 user-1]\n查日志" },
+    },
+    {
+      turnId: "turn-im-inbound",
+      seqEnd: 4,
+      item: { type: "tool_call", callId: "paseo-helper-1", name: "sub", status: "completed", detail: { type: "unknown", input: {}, output: {} } },
+    },
+    {
+      turnId: "turn-im-inbound",
+      seqEnd: 5,
+      item: { type: "assistant_message", text: "正常 IM 回合答复" },
+    },
+  ];
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-im-inbound");
+  assert.equal(sent.length, 0);
+
+  // 3) F23 敏感词拦截：整条不发送且记录 turnKey 防止后续重试泄密
+  timelineEntries = [
+    {
+      turnId: "turn-sensitive",
+      seqEnd: 6,
+      item: { type: "assistant_message", text: "结果包含 SECRET_LEAK_TOKEN 不应外发", agentMessage: { from: "sub" } },
+    },
+  ];
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-sensitive");
+  assert.equal(sent.length, 0);
+  assert.equal(bridge.blockedOutboundCount, 1);
+  assert.equal(state.hasSeen("turn:turn-sensitive"), true);
+  assert.ok(logs.some((line) => line.includes("[F23]")));
+
+  // 4) 存在尚未结束的 IM 入站 Job 时互斥跳过，绝不抢发
+  state.ensureJob("m-inflight", {
+    messageId: "m-inflight",
+    conversationKey: "group:oc_chat_guard:omt_guard_1",
+    chatId: "oc_chat_guard",
+    threadId: "omt_guard_1",
+    senderId: "user-1",
+    createdAt: Date.now(),
+    agentId: AGENT_ID,
+    dispatch: "sent",
+  });
+  timelineEntries = [
+    {
+      turnId: "turn-while-job-active",
+      seqEnd: 7,
+      item: { type: "user_message", text: '<paseo-system kind="agent-notification">完成</paseo-system>' },
+    },
+    {
+      turnId: "turn-while-job-active",
+      seqEnd: 8,
+      item: { type: "assistant_message", text: "不应在活跃 Job 期间抢发" },
+    },
+  ];
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-while-job-active");
+  assert.equal(sent.length, 0);
+
+  await state.drain();
+  await rm(root, { recursive: true, force: true });
 });

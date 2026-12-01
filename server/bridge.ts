@@ -22,6 +22,7 @@ import {
   pollCompletedBotRoutines,
   readPendingProposalsForAgent,
   readProposalsMap,
+  resolveConversationChatTarget,
   type PluginRpcCaller,
 } from "./paseo-bots-bridge.ts";
 import { AgentQueue } from "./queue.ts";
@@ -98,6 +99,7 @@ export class Bridge {
    *  防线①：收件人=ownerPairing.ownerChatId only（未配对=无通道，静默跳过）。
    *  通知文本只拼 allowlist 字段（bots+ 侧已脱敏）；发送失败降级 breadcrumb（watermark 不推进→下轮重试）。 */
   private readonly manuallyStoppedJobs = new Set<string>();
+  private readonly inFlightAutonomousTurns = new Set<string>();
   private routinePollInFlight = false;
 
   startOutboxPolling(pollMs = 15_000): void {
@@ -190,12 +192,16 @@ export class Bridge {
   /** F23 发送侧：会话有效去向命中契约 sensitiveCheck=true 条目时逐条测试
    * patterns（按 agentId 匹配契约条目，显式绑定与契约回退去向都覆盖）。
    * 返回命中的模式名（null = 放行）。非法正则跳过，不阻塞发送环。 */
-  private sensitiveHit(job: Job, text: string): string | null {
+  private sensitiveHit(
+    job: Pick<Job, "conversationKey"> & { agentId?: string | null },
+    text: string,
+  ): string | null {
     const targets = this.deps.contractTargets?.() ?? [];
     if (!targets.length || !text) return null;
     const target = resolveTarget(this.deps.config(), job.conversationKey, targets);
-    if (!target || target.kind !== "agent") return null;
-    const entry = targets.find((candidate) => candidate.agentId === target.agentId && candidate.sensitiveCheck);
+    const resolvedAgentId = target?.kind === "agent" ? target.agentId : (job.agentId ?? null);
+    if (!resolvedAgentId) return null;
+    const entry = targets.find((candidate) => candidate.agentId === resolvedAgentId && candidate.sensitiveCheck);
     if (!entry) return null;
     for (const pattern of entry.patterns) {
       try {
@@ -1239,14 +1245,144 @@ export class Bridge {
     return true;
   }
 
-  private async appendPendingProposals(job: Job, answer: string): Promise<string> {
+  private async appendPendingProposals(
+    job: Pick<Job, "conversationKey"> & { messageId?: string; agentId?: string | null },
+    answer: string,
+  ): Promise<string> {
     if (!this.deps.home) return answer;
     const currentAgentId =
-      this.deps.state.job(job.messageId)?.agentId ?? this.resolveKnownAgentId(job.conversationKey);
+      (job.messageId ? this.deps.state.job(job.messageId)?.agentId : undefined) ??
+      job.agentId ??
+      this.resolveKnownAgentId(job.conversationKey);
     if (!currentAgentId) return answer;
     const pending = await readPendingProposalsForAgent(this.deps.home, currentAgentId).catch(() => []);
     const section = formatPendingProposalsSection(pending);
     return section ? `${answer.trimEnd()}\n\n${section}` : answer;
+  }
+
+  /** 将绑定了 IM 会话的 Agent 在子 Agent 回调或 Heartbeat 唤醒后自发完成的回合推回对应 IM 会话。 */
+  async onAutonomousTurnCompleted(agentId: string, turnId: string): Promise<void> {
+    if (!agentId || !turnId || this.deps.signal?.aborted) return;
+    const { state } = this.deps;
+
+    const latestConv = Object.entries(state.get().conversations)
+      .filter(([, conv]) => conv.agentId === agentId)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)[0]?.[0];
+    const boundConv =
+      latestConv ??
+      Object.entries(this.deps.config().bindings).find(
+        ([, binding]) => binding?.kind === "agent" && binding.agentId === agentId,
+      )?.[0];
+    const conversationKey = boundConv;
+    if (!conversationKey) return;
+    const target = resolveConversationChatTarget(conversationKey);
+    if (!target) return;
+
+    const turnKey = turnId.length > 240 ? `turn:${createHash("sha256").update(turnId).digest("hex")}` : `turn:${turnId}`;
+    if (this.inFlightAutonomousTurns.has(turnId) || state.hasSeen(turnKey)) return;
+    if (Object.values(state.get().jobs).some((j) => j.agentId === agentId && j.delivery !== "done" && !j.failure)) {
+      return;
+    }
+
+    this.inFlightAutonomousTurns.add(turnId);
+    try {
+      const api = await this.deps.daemon();
+      const timeline = await api.agents.ref(agentId).timeline.refetch({
+        direction: "tail",
+        limit: 60,
+        wholeTurns: true,
+      });
+      const entries = (timeline.entries ?? []).filter((e) => e.turnId === turnId);
+      if (!entries.length) return;
+
+      const isOrdinaryImInbound = entries.some((entry) => {
+        const item = entry.item;
+        if (item.type !== "user_message") return false;
+        if ("messageId" in item && typeof item.messageId === "string" && item.messageId.startsWith("paseo-im:")) {
+          return true;
+        }
+        if (
+          "clientMessageId" in item &&
+          typeof item.clientMessageId === "string" &&
+          item.clientMessageId.startsWith("paseo-im:")
+        ) {
+          return true;
+        }
+        if (
+          typeof item.text === "string" &&
+          item.text.startsWith("[来自 ") &&
+          !item.text.includes("运行中补充提示（Hint）")
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (isOrdinaryImInbound) return;
+
+      const autonomousSystemRe =
+        /<paseo-system\b[^>]*\bkind="(?:agent-message|agent-notification|heartbeat|schedule|change-request)"/;
+      const hasAutonomousTrigger = entries.some((entry) => {
+        const item = entry.item;
+        if ("agentMessage" in item && Boolean((item as { agentMessage?: unknown }).agentMessage)) {
+          return true;
+        }
+        if (item.type === "tool_call" && typeof item.callId === "string" && item.callId.startsWith("paseo-")) {
+          return true;
+        }
+        if (item.type === "user_message" && typeof item.text === "string" && autonomousSystemRe.test(item.text)) {
+          return true;
+        }
+        return false;
+      });
+      if (!hasAutonomousTrigger) return;
+
+      let rawAnswer = "";
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const item = entries[i]?.item;
+        if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
+          rawAnswer = item.text.trim();
+          break;
+        }
+      }
+      if (!rawAnswer) return;
+      if (state.hasSeen(turnKey) || this.deps.signal?.aborted) return;
+
+      const recordSeen = () =>
+        state.mutate((draft) => {
+          draft.seenMessageIds = [
+            ...draft.seenMessageIds.filter((id) => id !== turnKey).slice(-999),
+            turnKey,
+          ];
+          const conv = draft.conversations[conversationKey];
+          if (conv) conv.updatedAt = Date.now();
+        });
+
+      const hit = this.sensitiveHit({ conversationKey, agentId }, rawAnswer);
+      if (hit) {
+        this.sensitiveBlockedCount += 1;
+        this.deps.log(
+          "warn",
+          `[F23] 自发回合出站回复命中敏感模式「${hit}」，已整条拦截不发送（累计 ${this.sensitiveBlockedCount}）：conv=${conversationKey}`,
+        );
+        await recordSeen();
+        return;
+      }
+
+      const finalText = await this.appendPendingProposals({ conversationKey, agentId }, rawAnswer);
+      const adapter = this.deps.adapter();
+      const chunks = splitChunks(finalText, adapter.capabilities.maxChunkChars);
+      for (const chunk of chunks) {
+        const sent = await adapter.sendText({
+          chatId: target.chatId,
+          threadId: target.threadId,
+          text: chunk,
+        });
+        if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
+      }
+      await recordSeen();
+    } finally {
+      this.inFlightAutonomousTurns.delete(turnId);
+    }
   }
 
   async pollBotRoutines(): Promise<void> {
