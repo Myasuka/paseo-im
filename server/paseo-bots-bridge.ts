@@ -3,10 +3,11 @@
  *  2) Poll completed routine runs and deliver results back to bound IM chats;
  *  3) Parse explicit/natural stop commands for fast in-flight interruption. */
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { Connection } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
+import { WriteChain } from "./files.ts";
 import type { StateStore } from "./state-store.ts";
 
 export type PluginRpcCaller = <T = unknown>(pluginId: string, method: string, input: unknown) => Promise<T>;
@@ -150,8 +151,36 @@ interface DeliveredRoutinesState {
   deliveredIds: string[];
 }
 
+interface SharedDirectRoutinesState {
+  version: 1;
+  deliveredKeys: string[];
+}
+
 const DELIVERED_MAX_ENTRIES = 2000;
 const CAS_MAX_RETRIES = 3;
+const directDeliveryChains = new Map<string, WriteChain>();
+
+function getDirectDeliveryChain(sharedDeliveredPath: string): WriteChain {
+  let chain = directDeliveryChains.get(sharedDeliveredPath);
+  if (!chain) {
+    chain = new WriteChain();
+    directDeliveryChains.set(sharedDeliveredPath, chain);
+  }
+  return chain;
+}
+
+async function readSharedDeliveredKeys(filePath: string): Promise<Set<string>> {
+  try {
+    const raw = await readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<SharedDirectRoutinesState> | null;
+    const keys = Array.isArray(parsed?.deliveredKeys)
+      ? parsed.deliveredKeys.filter((entry): entry is string => typeof entry === "string")
+      : [];
+    return new Set(keys);
+  } catch {
+    return new Set();
+  }
+}
 
 function newRoutineId(): string {
   return `r-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -629,12 +658,17 @@ export async function pollCompletedBotRoutines(opts: {
   config: Connection;
   state: StateStore;
   dataDir: string;
+  sharedDataDir?: string;
   pluginRpc: PluginRpcCaller;
   daemon?: () => Promise<PaseoApi>;
   deliverText: (target: { chatId: string; threadId?: string; text: string }) => Promise<void>;
   log: (level: "info" | "warn" | "error", message: string) => void;
 }): Promise<number> {
   const { config, state, dataDir, pluginRpc, daemon, deliverText, log } = opts;
+  const sharedRoot =
+    opts.sharedDataDir ??
+    (basename(dirname(dataDir)) === "connections" ? dirname(dirname(dataDir)) : dirname(dataDir));
+  const sharedDeliveredPath = join(sharedRoot, "delivered-direct-routines.json");
 
   let settingsRes: SettingsBotsReadResult;
   let statusRes: RoutineStatusResult;
@@ -764,6 +798,31 @@ export async function pollCompletedBotRoutines(opts: {
     return false;
   };
 
+  const deliverRunToTargets = async (
+    bot: BotConfigRecord,
+    routine: BotRoutineConfig,
+    run: RoutineRunRecord,
+    targets: { chatId: string; threadId?: string }[],
+  ): Promise<boolean> => {
+    const resolvedApi = await getApi();
+    const fullOutput = await fetchFullRunOutput(resolvedApi, run);
+    const text = formatRoutineResultMessage(bot.name, routine, run, fullOutput);
+
+    let allSucceeded = true;
+    for (const target of targets) {
+      try {
+        await deliverText({ chatId: target.chatId, threadId: target.threadId, text });
+      } catch (error) {
+        allSucceeded = false;
+        log(
+          "warn",
+          `[paseo-bots] 投递定时任务结果失败（${routine.id}/${run.id} -> ${target.chatId}）：${(error as Error).message}`,
+        );
+      }
+    }
+    return allSucceeded;
+  };
+
   let sentCount = 0;
   let dirty = false;
 
@@ -771,8 +830,9 @@ export async function pollCompletedBotRoutines(opts: {
     for (const routine of bot.routines ?? []) {
       const rawTarget = routine.resultsChatId?.trim();
       if (!rawTarget) continue;
+      const isDirectTarget = rawTarget.startsWith("group:") || rawTarget.startsWith("dm:");
       let targets: { chatId: string; threadId?: string }[] | undefined;
-      if (rawTarget.startsWith("group:") || rawTarget.startsWith("dm:")) {
+      if (isDirectTarget) {
         if (!(await doesConnectionOwnBot(bot))) continue;
         const direct = resolveConversationChatTarget(rawTarget);
         targets = direct ? [direct] : undefined;
@@ -794,22 +854,32 @@ export async function pollCompletedBotRoutines(opts: {
           continue;
         }
 
-        const resolvedApi = await getApi();
-        const fullOutput = await fetchFullRunOutput(resolvedApi, run);
-        const text = formatRoutineResultMessage(bot.name, routine, run, fullOutput);
-
-        let allSucceeded = true;
-        for (const target of targets) {
-          try {
-            await deliverText({ chatId: target.chatId, threadId: target.threadId, text });
-          } catch (error) {
-            allSucceeded = false;
-            log(
-              "warn",
-              `[paseo-bots] 投递定时任务结果失败（${routine.id}/${run.id} -> ${target.chatId}）：${(error as Error).message}`,
-            );
-          }
+        if (isDirectTarget) {
+          const claimKey = `${bot.id}:${routine.id}:${run.id}:${rawTarget}`;
+          const chain = getDirectDeliveryChain(sharedDeliveredPath);
+          await chain.run(async () => {
+            const sharedSet = await readSharedDeliveredKeys(sharedDeliveredPath);
+            if (sharedSet.has(claimKey)) {
+              deliveredSet.add(run.id);
+              dirty = true;
+              return;
+            }
+            const allSucceeded = await deliverRunToTargets(bot, routine, run, targets);
+            if (allSucceeded) {
+              sharedSet.add(claimKey);
+              await writeJsonAtomic(sharedDeliveredPath, {
+                version: 1,
+                deliveredKeys: [...sharedSet].slice(-DELIVERED_MAX_ENTRIES),
+              } satisfies SharedDirectRoutinesState);
+              deliveredSet.add(run.id);
+              dirty = true;
+              sentCount++;
+            }
+          });
+          continue;
         }
+
+        const allSucceeded = await deliverRunToTargets(bot, routine, run, targets);
         if (allSucceeded) {
           deliveredSet.add(run.id);
           dirty = true;

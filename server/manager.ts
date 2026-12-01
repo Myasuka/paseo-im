@@ -584,6 +584,7 @@ export class Manager {
         contractTargets: () => this.botsContract.all,
         home: this.home || process.env.PASEO_HOME || undefined,
         dataDir: connDir,
+        sharedDataDir: this.root,
         pluginRpc: (pluginId, method, input) => this.invokePluginRpc(pluginId, method, input),
         tryOwnerPairing: (senderId, chatId, code) =>
           applyOwnerPairing({ book: this.pairingBook, state, connectionId: connection.id, senderId, chatId, code }),

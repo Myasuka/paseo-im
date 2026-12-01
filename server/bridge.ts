@@ -63,6 +63,8 @@ export interface BridgeDeps {
   home?: string;
   /** 连接持久化数据目录（用于存储已投递的定时任务运行基线，可选）。 */
   dataDir?: string;
+  /** 插件级共享持久化目录（跨连接直接目标定时任务原子去重，可选）。 */
+  sharedDataDir?: string;
   /** 同宿主插件 RPC 调用器（可选）。 */
   pluginRpc?: PluginRpcCaller;
 }
@@ -1392,6 +1394,7 @@ export class Bridge {
         config: this.deps.config(),
         state: this.deps.state,
         dataDir: this.deps.dataDir,
+        sharedDataDir: this.deps.sharedDataDir,
         pluginRpc: this.deps.pluginRpc,
         daemon: () => this.deps.daemon(),
         log: this.deps.log,
