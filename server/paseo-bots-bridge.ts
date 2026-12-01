@@ -537,13 +537,23 @@ export function resolveConversationChatTarget(
 ): { chatId: string; threadId?: string } | null {
   if (conversationKey.startsWith("group:")) {
     const rest = conversationKey.slice("group:".length);
-    const threadIdx = rest.indexOf(":$");
-    if (threadIdx >= 0) {
-      const chatId = rest.slice(0, threadIdx);
-      const threadId = rest.slice(threadIdx + 2);
+    if (!rest) return null;
+    if (rest.startsWith("!") || rest.startsWith("@")) {
+      const threadIdx = rest.indexOf(":$");
+      if (threadIdx >= 0) {
+        const chatId = rest.slice(0, threadIdx);
+        const threadId = rest.slice(threadIdx + 1);
+        return chatId ? { chatId, threadId: threadId || undefined } : null;
+      }
+      return { chatId: rest };
+    }
+    const colonIdx = rest.indexOf(":");
+    if (colonIdx >= 0) {
+      const chatId = rest.slice(0, colonIdx);
+      const threadId = rest.slice(colonIdx + 1);
       return chatId ? { chatId, threadId: threadId || undefined } : null;
     }
-    return rest ? { chatId: rest } : null;
+    return { chatId: rest };
   }
   if (conversationKey.startsWith("dm:")) {
     const chatId = conversationKey.slice("dm:".length);
@@ -690,9 +700,15 @@ export async function pollCompletedBotRoutines(opts: {
 
   for (const bot of settingsRes.values.bots) {
     for (const routine of bot.routines ?? []) {
-      const targetAgentId = routine.resultsChatId;
-      if (!targetAgentId) continue;
-      const targets = agentChats.get(targetAgentId);
+      const rawTarget = routine.resultsChatId?.trim();
+      if (!rawTarget) continue;
+      let targets: { chatId: string; threadId?: string }[] | undefined;
+      if (rawTarget.startsWith("group:") || rawTarget.startsWith("dm:")) {
+        const direct = resolveConversationChatTarget(rawTarget);
+        targets = direct ? [direct] : undefined;
+      } else {
+        targets = agentChats.get(rawTarget);
+      }
       if (!targets?.length) continue;
 
       const record = statusRes.routines?.[routine.id];

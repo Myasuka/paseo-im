@@ -46,6 +46,7 @@ import {
   buildAnswerCard,
   buildProgressCard,
   CARD_MAX_BYTES as FORMAT_CARD_MAX_BYTES,
+  extractCardMarkdown,
   looksLikeFeishuMarkdown,
   sanitizeFeishuPlainText,
 } from "./card-format.ts";
@@ -63,6 +64,10 @@ const RECONNECT_DELAYS_MS = [1_000, 3_000, 5_000, 10_000, 30_000] as const;
 const SEEN_CAP = 1_000;
 const STREAMS_CAP = 32;
 const REACTIONS_CAP = 256;
+const THREAD_ROOTS_CAP = 500;
+const THREAD_CONTEXT_TIMEOUT_MS = 2_500;
+const THREAD_CONTEXT_ITEM_MAX_CHARS = 400;
+const THREAD_CONTEXT_TOTAL_MAX_CHARS = 2_800;
 const PROGRESS_PLACEHOLDER = "⏳ 正在处理…";
 
 const adapterStateSchema = z
@@ -92,6 +97,24 @@ export interface LarkMessageItem {
   body?: { content?: string } | null;
 }
 
+/** im.v1.message.list 返回的话题消息条目。 */
+export type LarkThreadMessageItem = Omit<LarkMessageItem, "sender"> & {
+  thread_id?: string;
+  root_id?: string;
+  deleted?: boolean;
+  sender?: {
+    id?: string;
+    id_type?: string;
+    sender_type?: string;
+    sender_name?: string;
+  } | null;
+  mentions?: Array<{
+    key?: string;
+    id?: string | { open_id?: string; union_id?: string; user_id?: string };
+    name?: string;
+  }>;
+};
+
 /** 媒体资源下载结果（SDK 返回 writeFile/getReadableStream 双通道）。 */
 export interface LarkResourceResult {
   writeFile(filePath: string): Promise<unknown>;
@@ -115,6 +138,22 @@ export interface LarkClientLike {
         get(payload: {
           path: { message_id: string };
         }): Promise<LarkEnvelope<{ items?: LarkMessageItem[] }>>;
+        list?(payload: {
+          params: {
+            container_id_type: string;
+            container_id: string;
+            sort_type?: "ByCreateTimeAsc" | "ByCreateTimeDesc";
+            page_size?: number;
+            page_token?: string;
+            with_sender_name?: boolean;
+          };
+        }): Promise<
+          LarkEnvelope<{
+            has_more?: boolean;
+            page_token?: string;
+            items?: LarkThreadMessageItem[];
+          }>
+        >;
       };
       messageResource: {
         get(payload: {
@@ -286,6 +325,7 @@ interface MediaTarget {
 interface StreamRecord {
   chatId: string;
   threadId?: string;
+  replyToId?: string;
   cardId: string | null;
   messageId?: string;
   sequence: number;
@@ -491,6 +531,7 @@ const EMOJI_TYPES: Record<string, string> = {
   "❤️": "HEART",
   "❤": "HEART",
   "✅": "DONE",
+  "👌": "OK",
   "😄": "SMILE",
   "😂": "LAUGH",
   "🎉": "PARTY",
@@ -572,7 +613,7 @@ export class FeishuAdapter implements ChannelAdapter {
     reactions: true,
     typing: false,
     maxChunkChars: MAX_CHUNK_CHARS,
-    threads: false,
+    threads: true,
   };
 
   /** 适配器会记住自己发出的 message_id，供回复触发判定。 */
@@ -591,6 +632,7 @@ export class FeishuAdapter implements ChannelAdapter {
   #own: string[] = [];
   #streams = new Map<string, StreamRecord>();
   #reactions = new Map<string, string>();
+  #threadRoots = new Map<string, string>();
   #reconnectTimer: NodeJS.Timeout | null = null;
   #reconnectIndex = 0;
   #started = false;
@@ -706,18 +748,19 @@ export class FeishuAdapter implements ChannelAdapter {
       msgType = "file";
       content = JSON.stringify({ file_key: key });
     }
-    const messageId = await this.#deliver(outbound.chatId, outbound.threadId, undefined, msgType, content);
+    const messageId = await this.#deliver(outbound.chatId, outbound.threadId, outbound.replyToId, msgType, content);
     if (outbound.caption?.trim()) {
       await this.sendText({
         chatId: outbound.chatId,
         threadId: outbound.threadId,
+        replyToId: outbound.replyToId,
         text: outbound.caption,
       });
     }
     return { messageId };
   }
 
-  async streamStart(chatId: string, threadId?: string): Promise<{ streamId: string }> {
+  async streamStart(chatId: string, threadId?: string, replyToId?: string): Promise<{ streamId: string }> {
     const streamId = `card-${crypto.randomUUID()}`;
     let cardId: string | null = null;
     let messageId: string | undefined;
@@ -739,7 +782,7 @@ export class FeishuAdapter implements ChannelAdapter {
         messageId = await this.#deliver(
           chatId,
           threadId,
-          undefined,
+          replyToId,
           "interactive",
           JSON.stringify({ type: "card", data: { card_id: cardId } }),
         );
@@ -756,6 +799,7 @@ export class FeishuAdapter implements ChannelAdapter {
     this.#streams.set(streamId, {
       chatId,
       ...(threadId ? { threadId } : {}),
+      ...(replyToId ? { replyToId } : {}),
       cardId,
       ...(messageId ? { messageId } : {}),
       sequence: 1,
@@ -806,6 +850,7 @@ export class FeishuAdapter implements ChannelAdapter {
           const sent = await this.sendText({
             chatId: record.chatId,
             threadId: record.threadId,
+            replyToId: record.replyToId,
             text: rawContent,
           });
           return { messageId: sent.messageId ?? record.messageId };
@@ -821,6 +866,7 @@ export class FeishuAdapter implements ChannelAdapter {
         const id = await this.#deliverChunkAsCardOrText({
           chatId: record.chatId,
           threadId: record.threadId,
+          replyToId: record.replyToId,
           text: chunk,
           ...(index === 0 ? { progress: record.lastProgress } : {}),
         });
@@ -1097,6 +1143,7 @@ export class FeishuAdapter implements ChannelAdapter {
     this.#ws = null;
     this.#streams.clear();
     this.#reactions.clear();
+    this.#threadRoots.clear();
   }
 
   async #handleEvent(event: FeishuReceiveEvent): Promise<void> {
@@ -1112,6 +1159,12 @@ export class FeishuAdapter implements ChannelAdapter {
     const message = event?.message ?? null;
     const sender = event?.sender ?? null;
     if (!message || !sender) return;
+    const rawThreadId = nonEmpty(message.thread_id);
+    const rawMessageId = nonEmpty(message.message_id);
+    const explicitRootId = nonEmpty(message.root_id);
+    if (rawThreadId && (explicitRootId || rawMessageId)) {
+      this.#rememberThreadRoot(rawThreadId, (explicitRootId ?? rawMessageId)!, Boolean(explicitRootId));
+    }
     // 机器人/应用自身消息不 emit，防止监控机器人或自身回环触发群内 @ 死循环。
     if (sender.sender_type === "app") return;
     const chatType = message.chat_type;
@@ -1155,23 +1208,122 @@ export class FeishuAdapter implements ChannelAdapter {
         ? mention || (await this.#isReplyToBot(parentId))
         : false;
 
+    const hasPayload = Boolean(text) || media.length > 0;
+    const isCommand = text.startsWith("/");
+    const threadContext =
+      hasPayload &&
+      chatType === "group" &&
+      rawThreadId &&
+      (mention || replyToBot || isCommand) &&
+      this.#client?.im.v1.message.list
+        ? await this.#fetchThreadContext(rawThreadId, messageId)
+        : undefined;
+
     const normalized: NormalizedMessage = {
       channel: "feishu",
       connectionId: this.#ctx.connectionId,
       kind: chatType === "group" ? "group" : "dm",
       chatId,
-      ...(message.thread_id ? { threadId: message.thread_id } : {}),
+      ...(rawThreadId ? { threadId: rawThreadId } : {}),
+      ...(threadContext ? { threadContext } : {}),
       senderId,
       messageId,
       timestamp: normalizeTimestamp(message.create_time),
       ...(text ? { text } : {}),
       ...(media.length > 0 ? { media } : {}),
       ...(parentId ? { replyTo: { id: parentId } } : {}),
-      trigger: { mention, replyToBot, command: text.startsWith("/") },
+      trigger: { mention, replyToBot, command: isCommand },
     };
     await this.#flushState();
-    if (!normalized.text && (normalized.media?.length ?? 0) === 0) return; // 噪音
+    if (!hasPayload) return; // 噪音
     this.#ctx.onMessage(normalized);
+  }
+
+  #rememberThreadRoot(threadId: string, rootMessageId: string, isExplicitRoot = false): void {
+    const tid = nonEmpty(threadId);
+    const rid = nonEmpty(rootMessageId);
+    if (!tid || !rid) return;
+    const existing = this.#threadRoots.get(tid);
+    const resolved = existing && !isExplicitRoot ? existing : rid;
+    if (existing !== undefined) {
+      this.#threadRoots.delete(tid);
+    } else if (this.#threadRoots.size >= THREAD_ROOTS_CAP) {
+      const oldest = this.#threadRoots.keys().next().value;
+      if (oldest !== undefined) this.#threadRoots.delete(oldest);
+    }
+    this.#threadRoots.set(tid, resolved);
+  }
+
+  async #fetchThreadContext(threadId: string, currentMessageId: string): Promise<string | undefined> {
+    const lister = this.#client?.im.v1.message.list;
+    if (!lister) return undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), THREAD_CONTEXT_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    let response: Awaited<ReturnType<typeof lister>> | null = null;
+    try {
+      response = await Promise.race([
+        lister({
+          params: {
+            container_id_type: "thread",
+            container_id: threadId,
+            sort_type: "ByCreateTimeDesc",
+            page_size: 15,
+            with_sender_name: true,
+          },
+        }).catch(() => null),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (!response || Number(response.code ?? 0) !== 0) return undefined;
+    const items = response.data?.items ?? [];
+    if (!items.length) return undefined;
+
+    for (const item of items) {
+      const explicitRoot = nonEmpty(item.root_id);
+      if (explicitRoot) {
+        this.#rememberThreadRoot(threadId, explicitRoot, true);
+        break;
+      }
+    }
+
+    const chronological = [...items].reverse().sort((a, b) => {
+      const ta = Number(a.create_time);
+      const tb = Number(b.create_time);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return 0;
+    });
+
+    const lines: string[] = [];
+    for (const item of chronological) {
+      if (item.deleted) continue;
+      const itemId = nonEmpty(item.message_id);
+      if (itemId && itemId === currentMessageId) continue;
+      const snippet = extractThreadItemText(item);
+      if (!snippet) continue;
+      const clipped =
+        snippet.length > THREAD_CONTEXT_ITEM_MAX_CHARS
+          ? `${snippet.slice(0, THREAD_CONTEXT_ITEM_MAX_CHARS - 1)}…`
+          : snippet;
+      const senderLabel = nonEmpty(item.sender?.sender_name) ?? nonEmpty(item.sender?.id) ?? "未知";
+      lines.push(`- ${senderLabel}: ${clipped}`);
+    }
+    if (!lines.length) return undefined;
+
+    const kept: string[] = [];
+    let totalChars = 0;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]!;
+      const added = kept.length === 0 ? line.length : line.length + 1;
+      if (totalChars + added > THREAD_CONTEXT_TOTAL_MAX_CHARS) break;
+      kept.push(line);
+      totalChars += added;
+    }
+    return kept.length ? kept.reverse().join("\n") : undefined;
   }
 
   async #isReplyToBot(parentId: string): Promise<boolean> {
@@ -1257,10 +1409,35 @@ export class FeishuAdapter implements ChannelAdapter {
     content: string,
   ): Promise<string | undefined> {
     const client = this.#requireClient();
-    const receipt = replyToId
+    let effectiveReplyToId = nonEmpty(replyToId) ?? undefined;
+    if (!effectiveReplyToId && threadId) {
+      effectiveReplyToId = this.#threadRoots.get(threadId);
+      if (!effectiveReplyToId && client.im.v1.message.list) {
+        try {
+          const listed = await client.im.v1.message.list({
+            params: {
+              container_id_type: "thread",
+              container_id: threadId,
+              sort_type: "ByCreateTimeAsc",
+              page_size: 1,
+            },
+          });
+          if (Number(listed?.code ?? 0) === 0) {
+            const firstId = nonEmpty(listed.data?.items?.[0]?.message_id);
+            if (firstId) {
+              this.#rememberThreadRoot(threadId, firstId, true);
+              effectiveReplyToId = firstId;
+            }
+          }
+        } catch (error) {
+          this.#ctx.log("warn", `查询飞书话题首帖失败，将降级发送（thread=${threadId}）：${descriptionOf(error)}`);
+        }
+      }
+    }
+    const receipt = effectiveReplyToId
       ? await client.im.v1.message
           .reply({
-            path: { message_id: replyToId },
+            path: { message_id: effectiveReplyToId },
             data: { msg_type: msgType, content, ...(threadId ? { reply_in_thread: true } : {}) },
           })
           .catch((error: unknown) => {
@@ -1274,7 +1451,7 @@ export class FeishuAdapter implements ChannelAdapter {
           .catch((error: unknown) => {
             throw feishuError("发送消息", error);
           });
-    const id = unwrap(replyToId ? "回复消息" : "发送消息", receipt).data?.message_id;
+    const id = unwrap(effectiveReplyToId ? "回复消息" : "发送消息", receipt).data?.message_id;
     if (id) this.#rememberOwn(id);
     return id;
   }
@@ -1357,6 +1534,46 @@ export class FeishuAdapter implements ChannelAdapter {
     if (!messageId || this.#own.includes(messageId)) return;
     pushCapped(this.#own, messageId, SEEN_CAP);
   }
+}
+
+/** 提取话题历史条目文本（兼容 text、post 与 interactive 卡片）。 */
+function extractThreadItemText(item: LarkThreadMessageItem): string {
+  const msgType = str(item.msg_type);
+  const parsed = parseJsonContent(item.body?.content);
+  let raw = "";
+  if (msgType === "text") {
+    raw = str(parsed?.text);
+  } else if (msgType === "post") {
+    raw = collectPost(parsed).text;
+  } else if (msgType === "interactive" && parsed) {
+    raw = extractCardMarkdown(parsed);
+    if (!raw) {
+      const legacyTitle = nonEmpty((parsed.header as { title?: { content?: unknown } } | undefined)?.title?.content) ?? nonEmpty(parsed.title);
+      const parts: string[] = legacyTitle ? [legacyTitle] : [];
+      const postFallback = collectPost({ content: parsed.elements }).text;
+      if (postFallback) {
+        parts.push(postFallback);
+      } else if (Array.isArray(parsed.elements)) {
+        for (const el of parsed.elements) {
+          if (!isRecord(el)) continue;
+          const textNode = isRecord(el.text) ? str(el.text.content) : str(el.content);
+          if (textNode.trim()) parts.push(textNode.trim());
+        }
+      }
+      raw = parts.join("\n");
+    }
+  }
+  if (!raw.trim()) return "";
+  for (const mention of item.mentions ?? []) {
+    const key = str(mention.key);
+    if (!key || !raw.includes(key)) continue;
+    const name = nonEmpty(mention.name);
+    raw = raw.split(key).join(name ? `@${name}` : "");
+  }
+  return raw
+    .replace(/<\/?(?:font|text_tag)(?:\s+[^>]*)?>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /** 会话标识按前缀判型：ou_=open_id，on_=union_id，其余（oc_ 开头的 chat_id）按 chat_id。 */

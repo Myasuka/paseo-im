@@ -30,6 +30,7 @@ export const jobSchema = z
     conversationKey: z.string().min(1).max(400),
     chatId: z.string().min(1).max(256),
     threadId: z.string().max(256).nullable().default(null),
+    threadContext: z.string().nullable().optional().default(null),
     senderId: z.string().min(1).max(256),
     text: z.string().max(20_000).nullable().default(null),
     routeKey: z.string().max(400).nullable().default(null),

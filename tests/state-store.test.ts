@@ -147,3 +147,61 @@ test("question 结构与 questionReply 校验", async () => {
     assert.equal(job?.questionReply, null);
   });
 });
+
+test("jobSchema 兼容缺省 threadContext 的旧状态文件并支持往返持久化", async () => {
+  await withStore(async (store, filePath) => {
+    const { writeFile } = await import("node:fs/promises");
+    const legacy = {
+      version: 1,
+      cursors: {},
+      seenMessageIds: [],
+      conversations: {},
+      groups: {},
+      pendingGroups: {},
+      ownerPairing: null,
+      ownerId: null,
+      ownerChatId: null,
+      jobs: {
+        "m-legacy": {
+          messageId: "m-legacy",
+          conversationKey: "group:oc_chat1:omt_thread1",
+          chatId: "oc_chat1",
+          threadId: "omt_thread1",
+          senderId: "user-1",
+          text: "旧记录",
+          routeKey: null,
+          agentId: null,
+          dispatch: null,
+          after: null,
+          answer: null,
+          delivery: null,
+          progressMessageId: null,
+          question: null,
+          questionReply: null,
+          failure: null,
+          deadlineAt: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    };
+    await writeFile(filePath, JSON.stringify(legacy), "utf8");
+    await store.load();
+    assert.equal(store.job("m-legacy")?.threadContext, null);
+
+    store.ensureJob("m-topic", {
+      messageId: "m-topic",
+      conversationKey: "group:oc_chat1:omt_thread1",
+      chatId: "oc_chat1",
+      threadId: "omt_thread1",
+      senderId: "user-2",
+      createdAt: 2,
+    });
+    store.updateJob("m-topic", { threadContext: "- user-1: 前序话题消息" });
+    await store.drain();
+
+    const reloaded = new StateStore("00000000-0000-4000-8000-000000000000", join(filePath, ".."));
+    await reloaded.load();
+    assert.equal(reloaded.job("m-topic")?.threadContext, "- user-1: 前序话题消息");
+  });
+});

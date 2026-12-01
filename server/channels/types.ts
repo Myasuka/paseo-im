@@ -38,7 +38,7 @@ export interface ChannelAdapter {
   sendText(outbound: OutboundText): Promise<SendResult>;
   sendMedia?(outbound: OutboundMedia): Promise<SendResult>;
   editMessage?(messageId: string, chatId: string, text: string): Promise<void>;
-  streamStart?(chatId: string, threadId?: string): Promise<{ streamId: string }>;
+  streamStart?(chatId: string, threadId?: string, replyToId?: string): Promise<{ streamId: string }>;
   streamUpdate?(streamId: string, update: StreamProgressUpdate): Promise<void>;
   streamAppend?(streamId: string, text: string): Promise<void>;
   streamFinish?(streamId: string, text: string): Promise<{ messageId?: string }>;

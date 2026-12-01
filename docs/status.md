@@ -16,6 +16,10 @@
 
 会话绑定现状（`connections/<id>/state.json` 的 conversations）：QQ/TG/微信 DM 均指向共同对话 agent（target-agent）。修改去向请走 App「连接详情 → 消息去向」保存——save 时自动把跟随旧 agent 的会话绑定迁移/矫正（gotchas §5.8），无需手动清理。
 
+行为语义更新（运行中旁路与飞书话题群）：
+- **运行中 Hint / Steer 旁路**：同一会话有正在运行的任务时，普通补充消息或 `/hint`、`/steer`、`补充：`、`提示：`、`纠偏：` 直接通过 `activeTurnBehavior: "steer"` 注入当前回合并秒回 `👌`；需要串行排队时可使用 `/queue`、`排队：` 或 `下一题：` 前缀（打 `⏳` 后入 `AgentQueue`）；pending `question` 澄清表单的回复仍优先走 `respondToQuestion`。
+- **飞书话题群全链路（`threads: true`）**：入站消息支持按 `thread_id` 自动摘录前序话题讨论并注入上下文；流式进度卡片与超长分片回退走 `reply` + `reply_in_thread: true`；定时巡检结果支持直接配置 `group:<chatId>`（群内新开独立话题）或 `group:<chatId>:<threadId>`（解析话题首帖跟帖进楼）。
+
 ## 2. 缺陷修复索引（实机调试全记录，按主题）
 
 | 主题 | 现象 | 根因 | 细节 |

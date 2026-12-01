@@ -10,6 +10,7 @@ import {
   parseBotProposalCommand,
   parseStopCommand,
   pollCompletedBotRoutines,
+  resolveConversationChatTarget,
   type BotProposal,
   type BotSettingsValues,
   type PluginRpcCaller,
@@ -586,6 +587,179 @@ test("在途打断指令绕过排队直接 reload Agent，空闲时自然语言�
   assert.equal(sendsToAgent.length, 1);
   assert.ok(sent.some((m) => m.text.includes("已中断当前正在执行的任务")));
   assert.ok(!sent.some((m) => m.text.includes("任务未能完成")));
+
+  await state.drain();
+  await rm(dataDir, { recursive: true, force: true });
+});
+
+test("resolveConversationChatTarget 与 pollCompletedBotRoutines 支持飞书话题群与直接会话投递", async () => {
+  assert.deepEqual(resolveConversationChatTarget("group:oc_chat1:omt_thread1"), {
+    chatId: "oc_chat1",
+    threadId: "omt_thread1",
+  });
+  assert.deepEqual(resolveConversationChatTarget("group:oc_chat1"), {
+    chatId: "oc_chat1",
+  });
+  assert.deepEqual(resolveConversationChatTarget("group:!room:host:$thread"), {
+    chatId: "!room:host",
+    threadId: "$thread",
+  });
+  assert.deepEqual(resolveConversationChatTarget("group:!room:host"), {
+    chatId: "!room:host",
+  });
+  assert.deepEqual(resolveConversationChatTarget("group:@alias:host"), {
+    chatId: "@alias:host",
+  });
+  assert.deepEqual(resolveConversationChatTarget("dm:ou_user1"), {
+    chatId: "ou_user1",
+  });
+  assert.deepEqual(resolveConversationChatTarget("dm:@alice:host"), {
+    chatId: "@alice:host",
+  });
+  assert.equal(resolveConversationChatTarget("unknown:foo"), null);
+
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-bots-topic-routines-"));
+  await writeFile(join(dataDir, "delivered-routines.json"), JSON.stringify({ version: 1, deliveredIds: [] }), "utf8");
+
+  const state = new StateStore(CONNECTION_ID, dataDir);
+  await state.load();
+  await state.mutate((draft) => {
+    draft.conversations["group:oc_chat2:omt_thread2"] = {
+      title: null,
+      agentId: "agent-topic-bound",
+      workspaceId: "wks-1",
+      updatedAt: Date.now(),
+    };
+  });
+
+  const pluginRpc = (async (_plugin: string, method: string) => {
+    if (method === "settings.bots.read") {
+      return {
+        status: "ready",
+        revision: "rev-1",
+        values: {
+          bots: [
+            {
+              id: "bot-topic",
+              name: "巡检Bot",
+              routines: [
+                {
+                  id: "r-group-new",
+                  name: "群每日简报",
+                  prompt: "daily",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-11-30T10:00:00.000Z" },
+                  resultsChatId: "group:oc_chat1",
+                  createdAt: "2026-11-30T09:00:00.000Z",
+                },
+                {
+                  id: "r-group-thread",
+                  name: "话题跟帖巡检",
+                  prompt: "thread",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-11-30T10:05:00.000Z" },
+                  resultsChatId: "group:oc_chat1:omt_thread1",
+                  createdAt: "2026-11-30T09:05:00.000Z",
+                },
+                {
+                  id: "r-agent-topic",
+                  name: "绑定话题回传",
+                  prompt: "bound",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-11-30T10:10:00.000Z" },
+                  resultsChatId: "agent-topic-bound",
+                  createdAt: "2026-11-30T09:10:00.000Z",
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (method === "bots.routines.status") {
+      return {
+        scheduler: true,
+        timeZone: "UTC",
+        error: null,
+        routines: {
+          "r-group-new": {
+            lastRunAt: "2026-11-30T10:01:00.000Z",
+            runs: [
+              {
+                id: "run-g-new",
+                trigger: "schedule",
+                scheduledFor: "2026-11-30T10:00:00.000Z",
+                startedAt: "2026-11-30T10:00:01.000Z",
+                endedAt: "2026-11-30T10:00:30.000Z",
+                status: "succeeded",
+                agentId: null,
+                output: "新开群话题结果",
+                error: null,
+              },
+            ],
+          },
+          "r-group-thread": {
+            lastRunAt: "2026-11-30T10:06:00.000Z",
+            runs: [
+              {
+                id: "run-g-thread",
+                trigger: "schedule",
+                scheduledFor: "2026-11-30T10:05:00.000Z",
+                startedAt: "2026-11-30T10:05:01.000Z",
+                endedAt: "2026-11-30T10:05:30.000Z",
+                status: "succeeded",
+                agentId: null,
+                output: "话题楼内结果",
+                error: null,
+              },
+            ],
+          },
+          "r-agent-topic": {
+            lastRunAt: "2026-11-30T10:11:00.000Z",
+            runs: [
+              {
+                id: "run-a-topic",
+                trigger: "schedule",
+                scheduledFor: "2026-11-30T10:10:00.000Z",
+                startedAt: "2026-11-30T10:10:01.000Z",
+                endedAt: "2026-11-30T10:10:30.000Z",
+                status: "succeeded",
+                agentId: null,
+                output: "绑定话题回传结果",
+                error: null,
+              },
+            ],
+          },
+        },
+      };
+    }
+    return {};
+  }) as PluginRpcCaller;
+
+  const delivered: { chatId: string; threadId?: string; text: string }[] = [];
+  const count = await pollCompletedBotRoutines({
+    config: makeConnection(),
+    state,
+    dataDir,
+    pluginRpc,
+    deliverText: async (target) => {
+      delivered.push(target);
+    },
+    log() {},
+  });
+
+  assert.equal(count, 3);
+  assert.deepEqual(
+    delivered.map((d) => ({ chatId: d.chatId, threadId: d.threadId })),
+    [
+      { chatId: "oc_chat1", threadId: undefined },
+      { chatId: "oc_chat1", threadId: "omt_thread1" },
+      { chatId: "oc_chat2", threadId: "omt_thread2" },
+    ],
+  );
+  assert.match(delivered[0]!.text, /新开群话题结果/);
+  assert.match(delivered[1]!.text, /话题楼内结果/);
+  assert.match(delivered[2]!.text, /绑定话题回传结果/);
 
   await state.drain();
   await rm(dataDir, { recursive: true, force: true });

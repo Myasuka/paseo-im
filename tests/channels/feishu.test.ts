@@ -20,8 +20,9 @@ import {
   type LarkEnvelope,
   type LarkMessageItem,
   type LarkResourceResult,
+  type LarkThreadMessageItem,
 } from "../../server/channels/feishu/index.ts";
-import { extractCardMarkdown } from "../../server/channels/feishu/card-format.ts";
+import { buildAnswerCard, extractCardMarkdown } from "../../server/channels/feishu/card-format.ts";
 import { UserFacingError } from "../../shared/errors.ts";
 import type { NormalizedMessage } from "../../shared/model.ts";
 import type { ImSettings } from "../../shared/settings.ts";
@@ -78,11 +79,20 @@ class FakeLark implements LarkClientLike {
   readonly reactionDeletes: { message_id: string; reaction_id: string }[] = [];
   readonly memberDeletes: { chat_id: string; id_list: string[]; member_id_type: string }[] = [];
   readonly resourceGets: { message_id: string; file_key: string; type: string }[] = [];
+  readonly listCalls: {
+    container_id_type: string;
+    container_id: string;
+    sort_type?: string;
+    page_size?: number;
+    with_sender_name?: boolean;
+  }[] = [];
   messageCounter = 0;
   reactionCounter = 0;
   onCardUpdate?: (payload: { card_id: string; sequence: number; data: Record<string, unknown> }) => Promise<void> | void;
   chatInfo: { owner_id?: string; user_manager_id_list?: string[] } = {};
   messageItems: LarkMessageItem[] = [];
+  listItemsBySort: { asc?: LarkThreadMessageItem[]; desc?: LarkThreadMessageItem[] } = {};
+  listError: Error | null = null;
   botInfo: unknown = { code: 0, bot: { open_id: BOT_OPEN_ID, app_name: "Paseo 机器人" } };
   botInfoError: Error | null = null;
   cardError: Error | null = null;
@@ -123,6 +133,15 @@ class FakeLark implements LarkClientLike {
           return { code: 0, data: { message_id: `om_reply_${this.messageCounter}` } };
         },
         get: async () => ({ code: 0, data: { items: this.messageItems } }),
+        list: async (payload) => {
+          this.listCalls.push(payload.params);
+          if (this.listError) throw this.listError;
+          const items =
+            payload.params.sort_type === "ByCreateTimeAsc"
+              ? (this.listItemsBySort.asc ?? [])
+              : (this.listItemsBySort.desc ?? []);
+          return { code: 0, data: { has_more: false, items } };
+        },
       },
       messageResource: {
         get: async (payload) => {
@@ -364,7 +383,7 @@ test("definition：渠道与能力（卡片流式进度、4 000 字分块）", a
     reactions: true,
     typing: false,
     maxChunkChars: 4000,
-    threads: false,
+    threads: true,
   });
   assert.equal(adapter.remembersOwnMessages, true);
 });
@@ -869,6 +888,7 @@ test("addReaction & removeReaction：扩展表情映射、PascalCase 透传与�
   await harness.adapter.start();
   await harness.adapter.addReaction!("om_msg1", "oc_group1", "👍");
   await harness.adapter.addReaction!("om_msg1", "oc_group1", "⏳");
+  await harness.adapter.addReaction!("om_msg1", "oc_group1", "👌");
   await harness.adapter.addReaction!("om_msg1", "oc_group1", "👀");
   await harness.adapter.addReaction!("om_msg1", "oc_group1", "🤔");
   await harness.adapter.addReaction!("om_msg1", "oc_group1", "❌");
@@ -876,6 +896,7 @@ test("addReaction & removeReaction：扩展表情映射、PascalCase 透传与�
   assert.deepEqual(harness.lark.reactions, [
     { message_id: "om_msg1", emoji_type: "THUMBSUP" },
     { message_id: "om_msg1", emoji_type: "Typing" },
+    { message_id: "om_msg1", emoji_type: "OK" },
     { message_id: "om_msg1", emoji_type: "OnIt" },
     { message_id: "om_msg1", emoji_type: "THINKING" },
     { message_id: "om_msg1", emoji_type: "CrossMark" },
@@ -1060,5 +1081,211 @@ test("流式进度：cardkit 创建失败但终稿含 Markdown 时，改走直�
   assert.match(md, /1\. 结果汇总/);
   assert.match(md, /\*\*version == 8\*\*/);
   assert.ok(result.messageId);
+  await harness.adapter.stop();
+});
+
+test("话题群入站：@ 触发自动拉取前序话题摘录（含 text/post/Card 2.0 卡片），过滤自身与 deleted，list 失败不阻塞", async () => {
+  const harness = await createHarness();
+  await harness.adapter.start();
+
+  const botCard = buildAnswerCard("### 巡检结论\n**服务状态正常**，延迟 P99=12ms");
+  const longText = "超长详情".repeat(150);
+  // ByCreateTimeDesc：最新在前，适配器需反转为正序并剔除当前消息与 deleted 条目
+  harness.lark.listItemsBySort.desc = [
+    {
+      message_id: "om_cur_topic",
+      thread_id: "omt_topic_1",
+      root_id: "om_topic_root",
+      msg_type: "text",
+      create_time: "1700000004000",
+      sender: { id: "ou_alice", sender_type: "user", sender_name: "用户A" },
+      body: { content: JSON.stringify({ text: "@_user_1 总结" }) },
+    },
+    {
+      message_id: "om_deleted_item",
+      deleted: true,
+      msg_type: "text",
+      create_time: "1700000003500",
+      sender: { id: "ou_bob", sender_type: "user", sender_name: "用户B" },
+      body: { content: JSON.stringify({ text: "不应出现的已删除消息" }) },
+    },
+    {
+      message_id: "om_bot_card_prev",
+      thread_id: "omt_topic_1",
+      root_id: "om_topic_root",
+      msg_type: "interactive",
+      create_time: "1700000003000",
+      sender: { id: "ou_other_bot", sender_type: "app", sender_name: "协作Bot" },
+      body: { content: JSON.stringify(botCard) },
+    },
+    {
+      message_id: "om_post_prev",
+      thread_id: "omt_topic_1",
+      root_id: "om_topic_root",
+      msg_type: "post",
+      create_time: "1700000002000",
+      sender: { id: "ou_carol", sender_type: "user", sender_name: "用户C" },
+      body: {
+        content: JSON.stringify({
+          title: "排查附件",
+          content: [[{ tag: "text", text: longText }]],
+        }),
+      },
+    },
+    {
+      message_id: "om_topic_root",
+      thread_id: "omt_topic_1",
+      root_id: "om_topic_root",
+      msg_type: "text",
+      create_time: "1700000001000",
+      sender: { id: "ou_alice", sender_type: "user" },
+      body: { content: JSON.stringify({ text: "发起话题：线上告警" }) },
+    },
+  ];
+
+  await harness.dispatcher.emit(
+    groupEvent("om_cur_topic", {
+      thread_id: "omt_topic_1",
+      root_id: "om_topic_root",
+      content: JSON.stringify({ text: "@_user_1 总结" }),
+      mentions: [{ key: "@_user_1", id: { open_id: BOT_OPEN_ID }, name: "Paseo" }],
+    }),
+  );
+
+  assert.equal(harness.lark.listCalls.length, 1);
+  assert.deepEqual(harness.lark.listCalls[0], {
+    container_id_type: "thread",
+    container_id: "omt_topic_1",
+    sort_type: "ByCreateTimeDesc",
+    page_size: 15,
+    with_sender_name: true,
+  });
+
+  assert.equal(harness.received.length, 1);
+  const msg = harness.received[0]!;
+  assert.equal(msg.threadId, "omt_topic_1");
+  assert.ok(msg.threadContext, "应自动填充 threadContext");
+  const lines = msg.threadContext.split("\n");
+  assert.equal(lines.length, 3);
+  assert.match(lines[0]!, /^- ou_alice: 发起话题：线上告警$/);
+  assert.match(lines[1]!, /^- 用户C: 排查附件 超长详情/);
+  assert.ok(lines[1]!.endsWith("…") && lines[1]!.length <= 420);
+  assert.match(lines[2]!, /^- 协作Bot: .*巡检结论.*服务状态正常/);
+  assert.ok(!msg.threadContext.includes("不应出现的已删除消息"));
+  assert.ok(!msg.threadContext.includes("总结"));
+
+  // 验证总长上限 2800 字与 list 异常容错
+  harness.lark.listItemsBySort.desc = Array.from({ length: 14 }, (_, idx) => ({
+    message_id: `om_long_${idx}`,
+    msg_type: "text",
+    create_time: String(1700000000000 + (14 - idx) * 1000),
+    sender: { id: `ou_u${idx}`, sender_type: "user", sender_name: `成员${idx}` },
+    body: { content: JSON.stringify({ text: `${idx}-` + "字".repeat(380) }) },
+  }));
+  await harness.dispatcher.emit(
+    groupEvent("om_cur_capped", {
+      thread_id: "omt_topic_2",
+      content: JSON.stringify({ text: "@_user_1 看下上限" }),
+      mentions: [{ key: "@_user_1", id: { open_id: BOT_OPEN_ID }, name: "Paseo" }],
+    }),
+  );
+  const capped = harness.received[1]!.threadContext ?? "";
+  assert.ok(capped.length > 0 && capped.length <= 2800, `length=${capped.length}`);
+
+  harness.lark.listError = new Error("network timeout");
+  await harness.dispatcher.emit(
+    groupEvent("om_cur_err", {
+      thread_id: "omt_topic_3",
+      content: JSON.stringify({ text: "@_user_1 容错" }),
+      mentions: [{ key: "@_user_1", id: { open_id: BOT_OPEN_ID }, name: "Paseo" }],
+    }),
+  );
+  assert.equal(harness.received.length, 3);
+  assert.equal(harness.received[2]!.threadContext, undefined);
+  await harness.adapter.stop();
+});
+
+test("话题群流式回复与超长分片：streamStart 传入 replyToId 后全程走 message.reply + reply_in_thread: true", async () => {
+  const harness = await createHarness();
+  await harness.adapter.start();
+  const { streamId } = await harness.adapter.streamStart!("oc_group1", "omt_topic_1", "om_msg_1");
+  assert.equal(harness.lark.creates.length, 0);
+  assert.equal(harness.lark.replies.length, 1);
+  assert.equal(harness.lark.replies[0]?.message_id, "om_msg_1");
+  assert.equal(harness.lark.replies[0]?.reply_in_thread, true);
+  assert.equal(harness.lark.replies[0]?.msg_type, "interactive");
+
+  const big = "字".repeat(6000);
+  const result = await harness.adapter.streamFinish!(streamId, big);
+  assert.equal(harness.lark.creates.length, 0);
+  assert.equal(harness.lark.replies.length, 3);
+  assert.ok(harness.lark.replies.every((r) => r.message_id === "om_msg_1" && r.reply_in_thread === true));
+  assert.ok(result.messageId);
+  await harness.adapter.stop();
+});
+
+test("话题路由回发：仅传 threadId 时走缓存或 message.list 解析首帖跟帖；无 threadId 时走 message.create 新开话题", async () => {
+  const harness = await createHarness();
+  await harness.adapter.start();
+
+  // 1) 通过入站消息缓存 threadId -> root_id
+  await harness.dispatcher.emit(
+    groupEvent("om_in_thread", {
+      thread_id: "omt_cached",
+      root_id: "om_root_cached",
+      content: JSON.stringify({ text: "入站" }),
+    }),
+  );
+  await harness.adapter.sendText({
+    chatId: "oc_group1",
+    threadId: "omt_cached",
+    text: "使用缓存首帖跟帖",
+  });
+  assert.equal(harness.lark.listCalls.length, 0);
+  assert.equal(harness.lark.replies.length, 1);
+  assert.equal(harness.lark.replies[0]?.message_id, "om_root_cached");
+  assert.equal(harness.lark.replies[0]?.reply_in_thread, true);
+
+  // 2) 未缓存的 threadId：经 message.list(ByCreateTimeAsc, page_size: 1) 查询首帖并缓存
+  harness.lark.listItemsBySort.asc = [{ message_id: "om_root_from_list" }];
+  await harness.adapter.sendText({
+    chatId: "oc_group1",
+    threadId: "omt_uncached",
+    text: "第一次查询首帖",
+  });
+  await harness.adapter.sendText({
+    chatId: "oc_group1",
+    threadId: "omt_uncached",
+    text: "第二次命中缓存",
+  });
+  assert.equal(harness.lark.listCalls.length, 1);
+  assert.deepEqual(harness.lark.listCalls[0], {
+    container_id_type: "thread",
+    container_id: "omt_uncached",
+    sort_type: "ByCreateTimeAsc",
+    page_size: 1,
+  });
+  assert.equal(harness.lark.replies[1]?.message_id, "om_root_from_list");
+  assert.equal(harness.lark.replies[2]?.message_id, "om_root_from_list");
+  assert.equal(harness.lark.replies[2]?.reply_in_thread, true);
+
+  // 3) 查无首帖时合理降级为 message.create，不抛错
+  harness.lark.listItemsBySort.asc = [];
+  await harness.adapter.sendText({
+    chatId: "oc_group1",
+    threadId: "omt_missing_root",
+    text: "查无首帖降级",
+  });
+  assert.equal(harness.lark.creates.length, 1);
+  assert.equal(harness.lark.creates[0]?.receive_id, "oc_group1");
+
+  // 4) 无 threadId 推送至群 chat_id：走 message.create 新开独立话题
+  await harness.adapter.sendText({
+    chatId: "oc_group1",
+    text: "每日群巡检新开话题",
+  });
+  assert.equal(harness.lark.creates.length, 2);
+  assert.equal(harness.lark.creates[1]?.receive_id, "oc_group1");
+  assert.equal(harness.lark.creates[1]?.receive_id_type, "chat_id");
   await harness.adapter.stop();
 });

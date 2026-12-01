@@ -37,6 +37,7 @@ export function createProgressSink(
   chatId: string,
   threadId: string | undefined,
   log: AdapterContext["log"],
+  replyToId?: string,
 ): ProgressSink {
   const mode = adapter.capabilities.progress;
   let messageId: string | null = null;
@@ -60,12 +61,17 @@ export function createProgressSink(
         return;
       }
       if (mode === "edit") {
-        const sent = await adapter.sendText({ chatId, threadId, text: PLACEHOLDER });
+        const sent = await adapter.sendText({
+          chatId,
+          threadId,
+          text: PLACEHOLDER,
+          ...(replyToId ? { replyToId } : {}),
+        });
         messageId = sent.messageId ?? null;
         return;
       }
       if (adapter.streamStart) {
-        const stream = await adapter.streamStart(chatId, threadId);
+        const stream = await adapter.streamStart(chatId, threadId, replyToId);
         streamId = stream.streamId;
       }
     },

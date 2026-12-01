@@ -32,6 +32,7 @@ export interface NormalizedMessage {
   kind: "dm" | "group";
   chatId: string;
   threadId?: string;
+  threadContext?: string;
   senderId: string;
   senderName?: string;
   messageId: string;

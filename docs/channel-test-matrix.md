@@ -34,8 +34,8 @@ A✅ B✅（退避/断线重连恢复）C✅（过滤/replyToBot/去重落盘）
 A✅ B✅（握手/心跳看门狗/4004/瞬断重连/stop/abort）C✅（dm/thread 创建与路由/reply/lookup 降级/snowflake）D✅（分块/message_reference 首块/空文本）E⚠️（editMessage 已测）F— G✅（leaveChat）H✅（去重）I✅（4004/心跳超时）J✅（原生线程）
 **缺口**：isAdmin（power levels 未实现也未测——discord 管理员判定待补实现+测试）；sendMedia 大附件上限；typing 独立断言已有（901 行）记 ⚠️。
 
-### feishu（31 用例）
-A✅（含 bot info 业务码/网络失败）B✅（WS 退避/abort 清理）C✅（p2p/群@占位替换/reply 双路径/去重重启/图片/文件/post 富文本）D✅（分块/reply_in_thread/空文本/业务码/sendMedia 30MB）E✅（cardkit 全序列/无权限降级/broken/超长分条）F— G✅（addReaction/leaveChat/isAdmin 群主+管理员）H✅（own 持久化）I⚠️（重连✅，无限速用例）J⚠️（命令菜单注册未测）
+### feishu（39 用例）
+A✅（含 bot info 业务码/网络失败）B✅（WS 退避/abort 清理）C✅（p2p/群@占位替换/reply 双路径/去重重启/图片/文件/post 富文本/话题前序摘录）D✅（分块/reply_in_thread/话题首帖缓存与 list 解析/空文本/业务码/sendMedia 30MB）E✅（cardkit 全序列+话题跟帖/无权限降级/broken/超长分条）F— G✅（addReaction 含 👌/leaveChat/isAdmin 群主+管理员）H✅（own 持久化）I⚠️（重连✅，无限速用例）J✅（`threads: true` 话题上下文与话题路由）
 **缺口**：菜单注册兜底；媒体下载受 imageMaxDownloadMb 约束的用例；语音占位。
 
 ### dingtalk（23 用例）
