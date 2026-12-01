@@ -1295,32 +1295,24 @@ export class Bridge {
       const entries = (timeline.entries ?? []).filter((e) => e.turnId === turnId);
       if (!entries.length) return;
 
-      const isOrdinaryImInbound = entries.some((entry) => {
-        const item = entry.item;
-        if (item.type !== "user_message") return false;
-        if ("messageId" in item && typeof item.messageId === "string" && item.messageId.startsWith("paseo-im:")) {
-          return true;
-        }
-        if (
-          "clientMessageId" in item &&
-          typeof item.clientMessageId === "string" &&
-          item.clientMessageId.startsWith("paseo-im:")
-        ) {
-          return true;
-        }
-        if (
-          typeof item.text === "string" &&
-          item.text.startsWith("[来自 ") &&
-          !item.text.includes("运行中补充提示（Hint）")
-        ) {
-          return true;
-        }
-        return false;
-      });
-      if (isOrdinaryImInbound) return;
-
       const autonomousSystemRe =
         /<paseo-system\b[^>]*\bkind="(?:agent-message|agent-notification|heartbeat|schedule|change-request)"/;
+      const hasDisallowedUserMessage = entries.some((entry) => {
+        const item = entry.item;
+        if (item.type !== "user_message") return false;
+        const text = typeof item.text === "string" ? item.text : "";
+        const isInFlightHint = text.startsWith("[来自 ") && text.includes("运行中补充提示（Hint）");
+        if (isInFlightHint) return false;
+        const msgId = "messageId" in item && typeof item.messageId === "string" ? item.messageId : "";
+        const clientMsgId =
+          "clientMessageId" in item && typeof item.clientMessageId === "string" ? item.clientMessageId : "";
+        if (msgId.startsWith("paseo-im:") || clientMsgId.startsWith("paseo-im:") || text.startsWith("[来自 ")) {
+          return true;
+        }
+        return !autonomousSystemRe.test(text);
+      });
+      if (hasDisallowedUserMessage) return;
+
       const hasAutonomousTrigger = entries.some((entry) => {
         const item = entry.item;
         if ("agentMessage" in item && Boolean((item as { agentMessage?: unknown }).agentMessage)) {
@@ -1329,7 +1321,12 @@ export class Bridge {
         if (item.type === "tool_call" && typeof item.callId === "string" && item.callId.startsWith("paseo-")) {
           return true;
         }
-        if (item.type === "user_message" && typeof item.text === "string" && autonomousSystemRe.test(item.text)) {
+        if (
+          item.type === "user_message" &&
+          typeof item.text === "string" &&
+          !item.text.startsWith("[来自 ") &&
+          autonomousSystemRe.test(item.text)
+        ) {
           return true;
         }
         return false;

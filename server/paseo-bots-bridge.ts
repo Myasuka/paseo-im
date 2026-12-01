@@ -684,6 +684,24 @@ export async function pollCompletedBotRoutines(opts: {
   }
 
   const agentChats = mapAgentTargetsToChats(config, state);
+  const knownAgentIds = new Set<string>();
+  if (config.target?.kind === "agent" && config.target.agentId) {
+    knownAgentIds.add(config.target.agentId);
+  }
+  if (config.groupTarget?.kind === "agent" && config.groupTarget.agentId) {
+    knownAgentIds.add(config.groupTarget.agentId);
+  }
+  for (const binding of Object.values(config.bindings)) {
+    if (binding?.kind === "agent" && binding.agentId) {
+      knownAgentIds.add(binding.agentId);
+    }
+  }
+  for (const conv of Object.values(state.get().conversations)) {
+    if (conv.agentId) {
+      knownAgentIds.add(conv.agentId);
+    }
+  }
+
   let api: PaseoApi | null | undefined;
   const getApi = async (): Promise<PaseoApi | null> => {
     if (api !== undefined) return api;
@@ -695,6 +713,57 @@ export async function pollCompletedBotRoutines(opts: {
     return api;
   };
 
+  const agentLabelCache = new Map<string, string | null>();
+  let knownBotLabelsPromise: Promise<Set<string>> | null = null;
+  const getKnownBotLabels = (): Promise<Set<string>> => {
+    if (!knownBotLabelsPromise) {
+      knownBotLabelsPromise = (async () => {
+        const labels = new Set<string>();
+        const resolvedApi = await getApi();
+        if (!resolvedApi || knownAgentIds.size === 0) return labels;
+        for (const aid of knownAgentIds) {
+          if (!agentLabelCache.has(aid)) {
+            const snap = await resolvedApi.agents.ref(aid).refresh().catch(() => null);
+            const rawLabel = snap?.agent?.labels?.["paseo-bots.bot"];
+            agentLabelCache.set(aid, typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : null);
+          }
+          const label = agentLabelCache.get(aid);
+          if (label) labels.add(label);
+        }
+        return labels;
+      })();
+    }
+    return knownBotLabelsPromise;
+  };
+
+  const doesConnectionOwnBot = async (bot: BotConfigRecord): Promise<boolean> => {
+    const botId = bot.id.trim();
+    const botName = bot.name.trim();
+    const knownLabels = await getKnownBotLabels();
+    if (botId && knownLabels.has(botId)) return true;
+    // 当前连接绑定过的 Agent 若已显式标注其他不同的 paseo-bots.bot，则不凭名字兜底越权投递
+    if (knownLabels.size > 0) return false;
+    const normalizedConnName = config.name.trim();
+    if (!normalizedConnName) return false;
+    if (
+      botName &&
+      (normalizedConnName === botName ||
+        normalizedConnName.endsWith(`· ${botName}`) ||
+        normalizedConnName.endsWith(`/${botName}`))
+    ) {
+      return true;
+    }
+    if (
+      botId &&
+      (normalizedConnName === botId ||
+        normalizedConnName.endsWith(`· ${botId}`) ||
+        normalizedConnName.endsWith(`/${botId}`))
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   let sentCount = 0;
   let dirty = false;
 
@@ -704,6 +773,7 @@ export async function pollCompletedBotRoutines(opts: {
       if (!rawTarget) continue;
       let targets: { chatId: string; threadId?: string }[] | undefined;
       if (rawTarget.startsWith("group:") || rawTarget.startsWith("dm:")) {
+        if (!(await doesConnectionOwnBot(bot))) continue;
         const direct = resolveConversationChatTarget(rawTarget);
         targets = direct ? [direct] : undefined;
       } else {

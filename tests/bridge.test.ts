@@ -1869,6 +1869,26 @@ test("onAutonomousTurnCompleted 安全边界：排除在途 Job、普通 IM 入�
   await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-desktop");
   assert.equal(sent.length, 0);
 
+  // 1b) 同一 turnId 内既有桌面端普通 user_message，又混入后台 agentMessage / paseo- tool_call 回调时绝不外泄到 IM
+  timelineEntries = [
+    { turnId: "turn-desktop-mixed", seqEnd: 20, item: { type: "user_message", text: "桌面端私人提问" } },
+    {
+      turnId: "turn-desktop-mixed",
+      seqEnd: 21,
+      item: {
+        type: "tool_call",
+        callId: "paseo-agent-message:cb-mixed",
+        name: "agent_message",
+        status: "completed",
+        agentMessage: { from: "sub-agent" },
+        detail: { type: "unknown", input: {}, output: {} },
+      },
+    },
+    { turnId: "turn-desktop-mixed", seqEnd: 22, item: { type: "assistant_message", text: "混合了桌面私聊的回复" } },
+  ];
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-desktop-mixed");
+  assert.equal(sent.length, 0);
+
   // 2) 普通 IM 入站回合（带 paseo-im: 或 [来自 ... 的消息）绝不重复推送
   timelineEntries = [
     {

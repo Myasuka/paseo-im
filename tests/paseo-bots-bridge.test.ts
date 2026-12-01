@@ -738,7 +738,7 @@ test("resolveConversationChatTarget 与 pollCompletedBotRoutines 支持飞书话
 
   const delivered: { chatId: string; threadId?: string; text: string }[] = [];
   const count = await pollCompletedBotRoutines({
-    config: makeConnection(),
+    config: { ...makeConnection(), name: "飞书 · 巡检Bot" },
     state,
     dataDir,
     pluginRpc,
@@ -763,4 +763,180 @@ test("resolveConversationChatTarget 与 pollCompletedBotRoutines 支持飞书话
 
   await state.drain();
   await rm(dataDir, { recursive: true, force: true });
+});
+
+test("pollCompletedBotRoutines 直接会话目标按 Bot 归属隔离：多连接并存时仅归属连接投递一次，异构标签优先阻断同名误投", async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), "paseo-bots-ownership-"));
+  const dirA = join(baseDir, "conn-a");
+  const dirB = join(baseDir, "conn-b");
+  const dirC = join(baseDir, "conn-c");
+  const dirD = join(baseDir, "conn-d");
+  await Promise.all([dirA, dirB, dirC, dirD].map((dir) => mkdir(dir, { recursive: true })));
+  await Promise.all(
+    [dirA, dirB, dirC, dirD].map((dir) =>
+      writeFile(join(dir, "delivered-routines.json"), JSON.stringify({ version: 1, deliveredIds: [] }), "utf8"),
+    ),
+  );
+
+  const pluginRpc = (async (_plugin: string, method: string) => {
+    if (method === "settings.bots.read") {
+      return {
+        status: "ready",
+        revision: "rev-1",
+        values: {
+          bots: [
+            {
+              id: "bot-a",
+              name: "工作助手",
+              routines: [
+                {
+                  id: "r-direct-a",
+                  name: "共享群日报",
+                  prompt: "daily",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-11-30T10:00:00.000Z" },
+                  resultsChatId: "group:oc_shared_1",
+                  createdAt: "2026-11-30T09:00:00.000Z",
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (method === "bots.routines.status") {
+      return {
+        scheduler: true,
+        timeZone: "UTC",
+        error: null,
+        routines: {
+          "r-direct-a": {
+            lastRunAt: "2026-11-30T10:01:00.000Z",
+            runs: [
+              {
+                id: "run-shared-1",
+                trigger: "schedule",
+                scheduledFor: "2026-11-30T10:00:00.000Z",
+                startedAt: "2026-11-30T10:00:01.000Z",
+                endedAt: "2026-11-30T10:00:30.000Z",
+                status: "succeeded",
+                agentId: null,
+                output: "归属投递正文",
+                error: null,
+              },
+            ],
+          },
+        },
+      };
+    }
+    return {};
+  }) as PluginRpcCaller;
+
+  const agentLabels: Record<string, string> = {
+    "agent-a": "bot-a",
+    "agent-b": "bot-b",
+    "agent-c": "bot-other",
+  };
+  const refreshCalls: string[] = [];
+  const api = {
+    agents: {
+      ref: (id: string) => ({
+        async refresh() {
+          refreshCalls.push(id);
+          const label = agentLabels[id];
+          return {
+            agent: {
+              id,
+              status: "idle",
+              archivedAt: null,
+              labels: label ? { "paseo-bots.bot": label } : {},
+            },
+          };
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const delivered: { conn: string; chatId: string; threadId?: string }[] = [];
+
+  // 连接 A：绑定了带标签 paseo-bots.bot = "bot-a" 的 agent-a -> 命中归属，投递 1 次
+  const stateA = new StateStore(CONNECTION_ID, dirA);
+  await stateA.load();
+  const countA = await pollCompletedBotRoutines({
+    config: {
+      ...makeConnection({ "group:oc_shared_1": { kind: "agent", agentId: "agent-a", sharedHistory: true } }),
+      name: "连接A",
+    },
+    state: stateA,
+    dataDir: dirA,
+    pluginRpc,
+    daemon: async () => api,
+    deliverText: async (t) => {
+      delivered.push({ conn: "A", chatId: t.chatId, threadId: t.threadId });
+    },
+    log() {},
+  });
+  assert.equal(countA, 1);
+
+  // 连接 B：绑定了带标签 paseo-bots.bot = "bot-b" 的 agent-b -> 不归属 bot-a，跳过
+  const stateB = new StateStore(CONNECTION_ID, dirB);
+  await stateB.load();
+  const countB = await pollCompletedBotRoutines({
+    config: {
+      ...makeConnection({ "group:oc_shared_1": { kind: "agent", agentId: "agent-b", sharedHistory: true } }),
+      name: "连接B",
+    },
+    state: stateB,
+    dataDir: dirB,
+    pluginRpc,
+    daemon: async () => api,
+    deliverText: async (t) => {
+      delivered.push({ conn: "B", chatId: t.chatId, threadId: t.threadId });
+    },
+    log() {},
+  });
+  assert.equal(countB, 0);
+
+  // 连接 C：连接名凑巧匹配 "飞书 · 工作助手"，但绑定过的 agent-c 显式带有其他标签 "bot-other" -> 绝不越权误投
+  const stateC = new StateStore(CONNECTION_ID, dirC);
+  await stateC.load();
+  const countC = await pollCompletedBotRoutines({
+    config: {
+      ...makeConnection({ "group:oc_other": { kind: "agent", agentId: "agent-c", sharedHistory: true } }),
+      name: "飞书 · 工作助手",
+    },
+    state: stateC,
+    dataDir: dirC,
+    pluginRpc,
+    daemon: async () => api,
+    deliverText: async (t) => {
+      delivered.push({ conn: "C", chatId: t.chatId, threadId: t.threadId });
+    },
+    log() {},
+  });
+  assert.equal(countC, 0);
+
+  // 连接 D：无绑定 Agent / 无可用 daemon，连接名为 "飞书/工作助手" -> 按连接名兜底归属，投递 1 次
+  const stateD = new StateStore(CONNECTION_ID, dirD);
+  await stateD.load();
+  const countD = await pollCompletedBotRoutines({
+    config: { ...makeConnection(), name: "飞书/工作助手" },
+    state: stateD,
+    dataDir: dirD,
+    pluginRpc,
+    deliverText: async (t) => {
+      delivered.push({ conn: "D", chatId: t.chatId, threadId: t.threadId });
+    },
+    log() {},
+  });
+  assert.equal(countD, 1);
+
+  assert.deepEqual(delivered, [
+    { conn: "A", chatId: "oc_shared_1", threadId: undefined },
+    { conn: "D", chatId: "oc_shared_1", threadId: undefined },
+  ]);
+  assert.ok(refreshCalls.length >= 3);
+
+  await Promise.all([stateA.drain(), stateB.drain(), stateC.drain(), stateD.drain()]);
+  await rm(baseDir, { recursive: true, force: true });
 });
