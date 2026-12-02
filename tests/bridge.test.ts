@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { mkdtemp, mkdir, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { Bridge, DeferredTimeoutError, messageIdentity, type BridgeDeps } from "../server/bridge.ts";
+import { Manager } from "../server/manager.ts";
+import { CHANNEL_DEFINITIONS } from "../server/channels/registry.ts";
 import { createProgressSink } from "../server/progress.ts";
 import { Router } from "../server/routing.ts";
 import { AgentQueue } from "../server/queue.ts";
@@ -2069,4 +2072,378 @@ test("onAutonomousTurnCompleted 安全边界：排除在途 Job、普通 IM 入�
 
   await state.drain();
   await rm(root, { recursive: true, force: true });
+});
+
+test("onAutonomousTurnCompleted 出站兜底：sendText 抛 230028 含邮箱与回显正文时脱敏日志并回推短提示，同时登记已读防重发", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-auto-fallback-"));
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  const convKey = "group:oc_chat_fb:omt_fb_1";
+  await state.mutate((draft) => {
+    draft.conversations[convKey] = {
+      title: null,
+      agentId: AGENT_ID,
+      workspaceId: "ws-1",
+      updatedAt: 6_000,
+    };
+  });
+
+  const sent: OutboundText[] = [];
+  const ownRemembered: string[] = [];
+  const logs: string[] = [];
+  let timelineEntries: unknown[] = [];
+  let sendAttempts = 0;
+  let nextSendError: ((outbound: OutboundText) => Error) | null = null;
+
+  const adapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "none",
+      markdown: "native",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: true,
+    },
+    async start() {},
+    async stop() {},
+    async sendText(outbound) {
+      sendAttempts += 1;
+      if (nextSendError) {
+        const makeErr = nextSendError;
+        nextSendError = null;
+        throw makeErr(outbound);
+      }
+      sent.push(outbound);
+      return { messageId: `om_fallback_${sent.length}` };
+    },
+    rememberOwnMessage(id) {
+      ownRemembered.push(id);
+    },
+  };
+
+  const handle = {
+    id: AGENT_ID,
+    timeline: {
+      refetch: async () => ({ epoch: "e1", entries: timelineEntries, error: null }),
+    },
+  };
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => connection(null),
+      adapter: () => adapter,
+      state,
+      queue: new AgentQueue(),
+      daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track() {}, resolve() {} },
+      signal: new AbortController().signal,
+      log: (level, message) => logs.push(`${level}: ${message}`),
+      contractTargets: () => [
+        { id: "target-fb", agentId: AGENT_ID, sensitiveCheck: true, patterns: ["SECRET_LEAK_TOKEN"] },
+      ],
+    },
+    new Router(async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi),
+  );
+
+  // 1) 主推送抛 230028，错误中同时携带 mailto/裸邮箱与回显正文（含敏感正文及邮箱）
+  const rawAnswer = "机密排查结果：核心结论已产出，联系 1709104+Myasuka@users.noreply.github.com";
+  timelineEntries = [
+    {
+      turnId: "turn-230028-fallback",
+      seqEnd: 101,
+      item: { type: "user_message", text: '<paseo-system kind="heartbeat">检查</paseo-system>' },
+    },
+    {
+      turnId: "turn-230028-fallback",
+      seqEnd: 102,
+      item: { type: "assistant_message", text: rawAnswer },
+    },
+  ];
+  nextSendError = (outbound) =>
+    new Error(
+      `飞书发送消息失败（错误码 230028）：audit blocked mailto:bot-noreply@example.com\n  payload=${outbound.text} notify=bot-noreply@example.com`,
+    );
+
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-230028-fallback");
+
+  assert.equal(sendAttempts, 2);
+  assert.equal(logs.length, 1);
+  const warnLog = logs[0]!;
+  assert.ok(warnLog.startsWith("warn: "));
+  assert.ok(warnLog.includes(`agentId=${AGENT_ID}`));
+  assert.ok(warnLog.includes("turnId=turn-230028-fallback"));
+  assert.ok(warnLog.includes(`conv=${convKey}`));
+  assert.ok(warnLog.includes("230028"));
+  assert.ok(warnLog.includes("[邮箱已脱敏]"));
+  assert.ok(warnLog.includes("[正文已省略]"));
+  assert.ok(!warnLog.includes("机密排查结果"));
+  assert.ok(!warnLog.includes("bot-noreply@example.com"));
+  assert.ok(!warnLog.includes("1709104+Myasuka@users.noreply.github.com"));
+  assert.ok(!warnLog.includes("@"));
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.chatId, "oc_chat_fb");
+  assert.equal(sent[0]!.threadId, "omt_fb_1");
+  assert.ok(sent[0]!.text.startsWith("⚠️ 后台回合已完成，但自动回推结果失败（"));
+  assert.ok(sent[0]!.text.endsWith("），请在 Paseo 中查看完整回复。"));
+  assert.ok(!sent[0]!.text.includes(rawAnswer));
+  assert.ok(!sent[0]!.text.includes("机密排查结果"));
+  assert.ok(!sent[0]!.text.includes("@"));
+  assert.deepEqual(ownRemembered, ["om_fallback_1"]);
+  assert.equal(state.hasSeen("turn:turn-230028-fallback"), true);
+
+  // 2) 已记录 turnKey 后再次触发同一 turnId，不重发也不重进兜底
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-230028-fallback");
+  assert.equal(sendAttempts, 2);
+  assert.equal(sent.length, 1);
+
+  // 3) 错误文案命中 F23 敏感模式时替换为「内容受限」；超长原因按 120 字符截断
+  timelineEntries = [
+    {
+      turnId: "turn-sensitive-reason",
+      seqEnd: 201,
+      item: { type: "user_message", text: '<paseo-system kind="agent-notification">完成</paseo-system>' },
+    },
+    {
+      turnId: "turn-sensitive-reason",
+      seqEnd: 202,
+      item: { type: "assistant_message", text: "正常安全摘要" },
+    },
+  ];
+  nextSendError = () => new Error("外层发送失败：SECRET_LEAK_TOKEN");
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-sensitive-reason");
+  assert.ok(logs[1]!.includes("内容受限"));
+  assert.ok(!logs[1]!.includes("SECRET_LEAK_TOKEN"));
+  assert.ok(sent[1]!.text.includes("（内容受限）"));
+
+  timelineEntries = [
+    {
+      turnId: "turn-long-reason",
+      seqEnd: 301,
+      item: { type: "user_message", text: '<paseo-system kind="schedule">定时</paseo-system>' },
+    },
+    {
+      turnId: "turn-long-reason",
+      seqEnd: 302,
+      item: { type: "assistant_message", text: "定时巡检正常" },
+    },
+  ];
+  nextSendError = () => new Error("E".repeat(160));
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-long-reason");
+  assert.ok(sent[2]!.text.includes(`（${"E".repeat(119)}…）`));
+
+  await state.drain();
+  await rm(root, { recursive: true, force: true });
+});
+
+test("onAutonomousTurnCompleted 双重失败：主推送与兜底提示均抛错时记录两条 warn、干净返回且允许后续重试", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-auto-double-fail-"));
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  const convKey = "group:oc_chat_both:omt_both_1";
+  await state.mutate((draft) => {
+    draft.conversations[convKey] = {
+      title: null,
+      agentId: AGENT_ID,
+      workspaceId: "ws-1",
+      updatedAt: 7_000,
+    };
+  });
+
+  const sent: OutboundText[] = [];
+  const ownRemembered: string[] = [];
+  const logs: string[] = [];
+  let attempt = 0;
+
+  const adapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "none",
+      markdown: "native",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: true,
+    },
+    async start() {},
+    async stop() {},
+    async sendText(outbound) {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error("主推送网络超时 contact bot-noreply@example.com");
+      }
+      if (attempt === 2) {
+        throw new Error(`兜底提示被拒 notice=${outbound.text} mailto:bot-noreply@example.com`);
+      }
+      sent.push(outbound);
+      return { messageId: `om_retry_${sent.length}` };
+    },
+    rememberOwnMessage(id) {
+      ownRemembered.push(id);
+    },
+  };
+
+  const rawAnswer = "双失败测试正文：1709104+Myasuka@users.noreply.github.com";
+  const handle = {
+    id: AGENT_ID,
+    timeline: {
+      refetch: async () => ({
+        epoch: "e1",
+        entries: [
+          {
+            turnId: "turn-both-fail",
+            seqEnd: 11,
+            item: { type: "user_message", text: '<paseo-system kind="heartbeat">检查</paseo-system>' },
+          },
+          {
+            turnId: "turn-both-fail",
+            seqEnd: 12,
+            item: { type: "assistant_message", text: rawAnswer },
+          },
+        ],
+        error: null,
+      }),
+    },
+  };
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => connection(null),
+      adapter: () => adapter,
+      state,
+      queue: new AgentQueue(),
+      daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track() {}, resolve() {} },
+      signal: new AbortController().signal,
+      log: (level, message) => logs.push(`${level}: ${message}`),
+    },
+    new Router(async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi),
+  );
+
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-both-fail");
+
+  assert.equal(attempt, 2);
+  assert.equal(sent.length, 0);
+  assert.equal(ownRemembered.length, 0);
+  assert.equal(state.hasSeen("turn:turn-both-fail"), false);
+
+  const warnLogs = logs.filter((line) => line.startsWith("warn: "));
+  assert.equal(warnLogs.length, 2);
+  assert.ok(warnLogs[0]!.includes("自发回合结果回推失败"));
+  assert.ok(warnLogs[0]!.includes(`agentId=${AGENT_ID}`));
+  assert.ok(warnLogs[0]!.includes("turnId=turn-both-fail"));
+  assert.ok(warnLogs[0]!.includes(`conv=${convKey}`));
+  assert.ok(warnLogs[0]!.includes("[邮箱已脱敏]"));
+  assert.ok(!warnLogs[0]!.includes("@"));
+
+  assert.ok(warnLogs[1]!.includes("自发回合兜底提示发送失败"));
+  assert.ok(warnLogs[1]!.includes(`agentId=${AGENT_ID}`));
+  assert.ok(warnLogs[1]!.includes("turnId=turn-both-fail"));
+  assert.ok(warnLogs[1]!.includes(`conv=${convKey}`));
+  assert.ok(warnLogs[1]!.includes("[正文已省略]"));
+  assert.ok(warnLogs[1]!.includes("[邮箱已脱敏]"));
+  assert.ok(!warnLogs[1]!.includes("⚠️ 后台回合已完成"));
+  assert.ok(!warnLogs[1]!.includes(rawAnswer));
+  assert.ok(!warnLogs[1]!.includes("@"));
+
+  // inFlightAutonomousTurns 已清理且未标记 seen，再次触发可正常重试成功
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-both-fail");
+  assert.equal(attempt, 3);
+  assert.deepEqual(sent, [
+    {
+      chatId: "oc_chat_both",
+      threadId: "omt_both_1",
+      text: rawAnswer,
+    },
+  ]);
+  assert.deepEqual(ownRemembered, ["om_retry_1"]);
+  assert.equal(state.hasSeen("turn:turn-both-fail"), true);
+
+  await state.drain();
+  await rm(root, { recursive: true, force: true });
+});
+
+test("Manager.onAgentTurnAfter：onAutonomousTurnCompleted 异常时记录脱敏 console.warn 而不静默吞错", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-mgr-turn-after-"));
+  const home = await mkdtemp(join(tmpdir(), "paseo-im-mgr-home-"));
+  const warns: string[] = [];
+
+  t.mock.method(console, "warn", (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  });
+  t.mock.method(CHANNEL_DEFINITIONS.feishu, "create", (): ChannelAdapter => ({
+    channel: "feishu",
+    capabilities: {
+      progress: "none",
+      markdown: "plain",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: true,
+    },
+    async start() {},
+    async stop() {},
+    async sendText() {
+      return {};
+    },
+  }));
+
+  const manager = new Manager(home, root, {
+    daemon: async () => {
+      throw new Error(
+        "daemon 暂不可用\n  请联系 mailto:bot-noreply@example.com 或 1709104+Myasuka@users.noreply.github.com",
+      );
+    },
+  });
+
+  try {
+    await manager.registry.load();
+    const conn = connectionSchema.parse({
+      id: randomUUID(),
+      channel: "feishu",
+      name: "测试飞书",
+      enabled: true,
+      target: null,
+      bindings: {
+        "group:oc_chat_mgr:omt_mgr_1": { kind: "agent", agentId: AGENT_ID, sharedHistory: true },
+      },
+      policy: emptyPolicy(),
+      revision: 0,
+      appId: "cli_test_mgr",
+      domain: "feishu",
+    }) as Connection;
+    await manager.registry.add(conn);
+
+    const status = await manager.test(conn.id);
+    assert.equal(status.ok, true);
+
+    await manager.onAgentTurnAfter(AGENT_ID, "turn-mgr-err", { kind: "completed" });
+
+    assert.equal(warns.length, 1);
+    const warnLine = warns[0]!;
+    assert.ok(warnLine.includes("[paseo-im feishu/测试飞书]"));
+    assert.ok(warnLine.includes("自发回合完成回调处理异常"));
+    assert.ok(warnLine.includes(`agentId=${AGENT_ID}`));
+    assert.ok(warnLine.includes("turnId=turn-mgr-err"));
+    assert.ok(warnLine.includes("daemon 暂不可用 请联系 [邮箱已脱敏] 或 [邮箱已脱敏]"));
+    assert.ok(!warnLine.includes("bot-noreply@example.com"));
+    assert.ok(!warnLine.includes("1709104+Myasuka@users.noreply.github.com"));
+    assert.ok(!warnLine.includes("@"));
+    assert.ok(!warnLine.includes("\n"));
+  } finally {
+    await manager.stop();
+    await rm(root, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+  }
 });

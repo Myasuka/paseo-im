@@ -21,6 +21,7 @@ import {
   type LarkMessageItem,
   type LarkResourceResult,
   type LarkThreadMessageItem,
+  maskFeishuAuditSensitiveText,
 } from "../../server/channels/feishu/index.ts";
 import { buildAnswerCard, extractCardMarkdown } from "../../server/channels/feishu/card-format.ts";
 import { UserFacingError } from "../../shared/errors.ts";
@@ -194,13 +195,13 @@ class FakeLark implements LarkClientLike {
     },
   };
 
-  readonly cardkit: LarkClientLike["cardkit"] = {
+  readonly cardkit: NonNullable<LarkClientLike["cardkit"]> = {
     v1: {
       card: {
         create: async (payload) => {
           if (this.cardError) throw this.cardError;
           this.cardCreates.push(JSON.parse(payload.data.data) as Record<string, unknown>);
-          return { code: 0, data: { card_id: "card_v1_1" } };
+          return { code: 0, data: { card_id: `card_v1_${this.cardCreates.length}` } };
         },
         update: async (payload) => {
           if (this.cardUpdateError) throw this.cardUpdateError;
@@ -1313,4 +1314,229 @@ test("话题路由回发：仅传 threadId 时走缓存或 message.list 解析�
   assert.equal(harness.lark.creates[1]?.receive_id, "oc_group1");
   assert.equal(harness.lark.creates[1]?.receive_id_type, "chat_id");
   await harness.adapter.stop();
+});
+
+test("sendText：Markdown 优先经 cardkit 建卡发送，cardkit 缺失或非 230028 失败时回退直发卡片", async () => {
+  // 0) 脱敏助手：仅替换邮箱里的 @，保留 @昵称 / @_user_1 / npm scope / 版本号
+  assert.equal(
+    maskFeishuAuditSensitiveText(
+      "Author 1709104+Myasuka@users.noreply.github.com dev-bot@example.com @昵称 @_user_1 @larksuiteoapi/node-sdk pkg@1.2.3",
+    ),
+    "Author 1709104+Myasuka[at]users.noreply.github.com dev-bot[at]example.com @昵称 @_user_1 @larksuiteoapi/node-sdk pkg@1.2.3",
+  );
+  assert.equal(maskFeishuAuditSensitiveText("无艾特文本"), "无艾特文本");
+
+  // 1) 正常 cardkit 可用：sendText Markdown 优先 cardkit.v1.card.create + card_id 发送
+  const okHarness = await createHarness();
+  await okHarness.adapter.start();
+  const mdText = "### 巡检报告\n- 正常：**v1.0**\n- 包：@larksuiteoapi/node-sdk";
+  const okResult = await okHarness.adapter.sendText({ chatId: "oc_group1", text: mdText });
+  assert.equal(okHarness.lark.cardCreates.length, 1);
+  assert.equal(okHarness.lark.cardCreates[0]?.schema, "2.0");
+  assert.equal(okHarness.lark.creates.length, 1);
+  assert.equal(okHarness.lark.creates[0]?.msg_type, "interactive");
+  assert.deepEqual(JSON.parse(okHarness.lark.creates[0]?.content ?? "{}"), {
+    type: "card",
+    data: { card_id: "card_v1_1" },
+  });
+  assert.ok(okResult.messageId);
+  await okHarness.adapter.stop();
+
+  // 2) 客户端无 cardkit 属性：直接发送 Card 2.0 interactive JSON
+  const baseLark = new FakeLark();
+  const noCardkitClient: LarkClientLike = {
+    im: baseLark.im,
+    request: (payload) => baseLark.request(payload),
+  };
+  const noCardkitHarness = await createHarness({
+    depsOverride: { client: noCardkitClient, createClient: () => noCardkitClient },
+  });
+  await noCardkitHarness.adapter.start();
+  await noCardkitHarness.adapter.sendText({ chatId: "oc_group1", text: mdText });
+  assert.equal(baseLark.cardCreates.length, 0);
+  assert.equal(baseLark.creates.length, 1);
+  assert.equal(baseLark.creates[0]?.msg_type, "interactive");
+  assert.equal(
+    (JSON.parse(baseLark.creates[0]?.content ?? "{}") as Record<string, unknown>).schema,
+    "2.0",
+  );
+  await noCardkitHarness.adapter.stop();
+
+  // 3) cardkit.v1.card.create 非 230028 失败：记录警告并平滑回退直发 Card 2.0 JSON
+  const fallbackHarness = await createHarness();
+  await fallbackHarness.adapter.start();
+  fallbackHarness.lark.cardError = new Error("cardkit service unavailable");
+  await fallbackHarness.adapter.sendText({ chatId: "oc_group1", text: mdText });
+  assert.match(fallbackHarness.logs.join("\n"), /CardKit 卡片发送失败，回退直发卡片/);
+  assert.equal(fallbackHarness.lark.creates.length, 1);
+  assert.equal(fallbackHarness.lark.creates[0]?.msg_type, "interactive");
+  assert.equal(
+    (JSON.parse(fallbackHarness.lark.creates[0]?.content ?? "{}") as Record<string, unknown>).schema,
+    "2.0",
+  );
+  await fallbackHarness.adapter.stop();
+});
+
+test("sendText & streamFinish：230028 内容审计拦截自动脱敏邮箱并重试，非邮箱 230028 不死循环", async () => {
+  const auditMsg = "The messages do NOT pass the audit, ext=contain sensitive data: EMAIL_ADDRESS";
+
+  // 1) sendText Markdown（CardKit 路径）返回 { code: 230028, msg } -> 脱敏邮箱后重试成功
+  const mdHarness = await createHarness();
+  await mdHarness.adapter.start();
+  let mdCreateCalls = 0;
+  mdHarness.lark.cardkit.v1.card.create = async (payload) => {
+    mdCreateCalls += 1;
+    if (payload.data.data.includes("@users.noreply.github.com")) {
+      return { code: 230028, msg: auditMsg };
+    }
+    const parsed = JSON.parse(payload.data.data) as Record<string, unknown>;
+    mdHarness.lark.cardCreates.push(parsed);
+    return { code: 0, data: { card_id: `card_v1_${mdHarness.lark.cardCreates.length}` } };
+  };
+  const mdPayload = [
+    "### 提交检查",
+    "- 作者：1709104+Myasuka@users.noreply.github.com",
+    "- 保留：@昵称 @_user_1 @larksuiteoapi/node-sdk pkg@1.2.3",
+  ].join("\n");
+  const mdRes = await mdHarness.adapter.sendText({ chatId: "oc_group1", text: mdPayload });
+  assert.equal(mdCreateCalls, 2);
+  assert.equal(mdHarness.lark.creates.length, 1);
+  assert.deepEqual(JSON.parse(mdHarness.lark.creates[0]?.content ?? "{}"), {
+    type: "card",
+    data: { card_id: "card_v1_1" },
+  });
+  const retriedCardMd = cardContent(mdHarness.lark.cardCreates[0]);
+  assert.match(retriedCardMd, /1709104\+Myasuka\[at\]users\.noreply\.github\.com/);
+  assert.match(retriedCardMd, /@昵称 @_user_1 @larksuiteoapi\/node-sdk pkg@1\.2\.3/);
+  assert.ok(mdHarness.logs.some((line) => line.startsWith("warn:") && line.includes("230028")));
+  assert.ok(mdRes.messageId);
+  await mdHarness.adapter.stop();
+
+  // 2) streamFinish 兜底 Markdown（直发 cardJson 路径）HTTP 400 response.data 携带 230028 -> 脱敏重试仍发卡片
+  const streamLark = new FakeLark();
+  const streamNoCardkit: LarkClientLike = {
+    im: streamLark.im,
+    request: (payload) => streamLark.request(payload),
+  };
+  let streamCreateCalls = 0;
+  const origStreamCreate = streamLark.im.v1.message.create;
+  streamLark.im.v1.message.create = async (payload) => {
+    streamCreateCalls += 1;
+    if (payload.data.content.includes("@users.noreply.github.com")) {
+      const httpErr = Object.assign(new Error("Request failed with status code 400"), {
+        response: { status: 400, data: { code: 230028, msg: auditMsg } },
+      });
+      throw httpErr;
+    }
+    return origStreamCreate(payload);
+  };
+  const streamHarness = await createHarness({
+    depsOverride: { client: streamNoCardkit, createClient: () => streamNoCardkit },
+  });
+  await streamHarness.adapter.start();
+  const { streamId } = await streamHarness.adapter.streamStart!("oc_group1");
+  const finishRes = await streamHarness.adapter.streamFinish!(
+    streamId,
+    "### 巡检详情\n负责人：1709104+Myasuka@users.noreply.github.com",
+  );
+  assert.equal(streamCreateCalls, 2);
+  assert.equal(streamLark.creates.length, 1);
+  assert.equal(streamLark.creates[0]?.msg_type, "interactive");
+  const finishedCard = JSON.parse(streamLark.creates[0]?.content ?? "{}") as Record<string, unknown>;
+  assert.equal(finishedCard.schema, "2.0");
+  assert.match(cardContent(finishedCard), /1709104\+Myasuka\[at\]users\.noreply\.github\.com/);
+  assert.ok(streamHarness.logs.some((line) => line.startsWith("warn:") && line.includes("230028")));
+  assert.ok(finishRes.messageId);
+  await streamHarness.adapter.stop();
+
+  // 3) 纯文本短消息（HTTP 400 response.data 与 { code: 230028, msg } 返回值）-> 脱敏邮箱后重试成功
+  const plainHarness = await createHarness();
+  await plainHarness.adapter.start();
+  let plainCreateCalls = 0;
+  const origPlainCreate = plainHarness.lark.im.v1.message.create;
+  plainHarness.lark.im.v1.message.create = async (payload) => {
+    plainCreateCalls += 1;
+    if (payload.data.content.includes("dev-bot@example.com")) {
+      throw Object.assign(new Error("Request failed with status code 400"), {
+        response: { status: 400, data: { code: 230028, msg: auditMsg } },
+      });
+    }
+    return origPlainCreate(payload);
+  };
+  const plainRes = await plainHarness.adapter.sendText({
+    chatId: "oc_group1",
+    text: "请联系 dev-bot@example.com 处理告警",
+  });
+  assert.equal(plainCreateCalls, 2);
+  assert.equal(plainHarness.lark.creates.length, 1);
+  assert.equal(plainHarness.lark.creates[0]?.msg_type, "text");
+  assert.equal(
+    JSON.parse(plainHarness.lark.creates[0]?.content ?? "{}").text,
+    "请联系 dev-bot[at]example.com 处理告警",
+  );
+  assert.ok(plainHarness.logs.some((line) => line.startsWith("warn:") && line.includes("230028")));
+  assert.ok(plainRes.messageId);
+
+  let replyCalls = 0;
+  const origReply = plainHarness.lark.im.v1.message.reply;
+  plainHarness.lark.im.v1.message.reply = async (payload) => {
+    replyCalls += 1;
+    if (payload.data.content.includes("dev-bot@example.com")) {
+      return { code: 230028, msg: auditMsg };
+    }
+    return origReply(payload);
+  };
+  await plainHarness.adapter.sendText({
+    chatId: "oc_group1",
+    replyToId: "om_parent_1",
+    text: "回复请抄送 dev-bot@example.com",
+  });
+  assert.equal(replyCalls, 2);
+  assert.equal(plainHarness.lark.replies.length, 1);
+  assert.equal(
+    JSON.parse(plainHarness.lark.replies[0]?.content ?? "{}").text,
+    "回复请抄送 dev-bot[at]example.com",
+  );
+
+  // 4) 非邮箱 230028（脱敏后文本无变化）-> 直接抛出含 230028 的 UserFacingError，不重试循环
+  let nonEmailPlainCalls = 0;
+  plainHarness.lark.im.v1.message.create = async () => {
+    nonEmailPlainCalls += 1;
+    return { code: 230028, msg: "The messages do NOT pass the audit" };
+  };
+  await assert.rejects(
+    plainHarness.adapter.sendText({ chatId: "oc_group1", text: "普通纯文本不含邮箱" }),
+    (error: unknown) => {
+      assert.ok(error instanceof UserFacingError);
+      assert.match(error.message, /230028/);
+      assert.match(error.message, /未通过内容审计/);
+      assert.match(error.message, /do NOT pass the audit/);
+      assert.ok(!error.message.includes("[object Object]"));
+      return true;
+    },
+  );
+  assert.equal(nonEmailPlainCalls, 1);
+
+  let nonEmailMdCalls = 0;
+  plainHarness.lark.cardkit.v1.card.create = async () => {
+    nonEmailMdCalls += 1;
+    throw Object.assign(new Error("Request failed with status code 400"), {
+      response: { status: 400, data: { code: 230028, msg: "The messages do NOT pass the audit" } },
+    });
+  };
+  await assert.rejects(
+    plainHarness.adapter.sendText({
+      chatId: "oc_group1",
+      text: "### 状态\n依赖 @larksuiteoapi/node-sdk 与 pkg@1.2.3",
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof UserFacingError);
+      assert.match(error.message, /230028/);
+      assert.match(error.message, /未通过内容审计/);
+      assert.match(error.message, /do NOT pass the audit/);
+      return true;
+    },
+  );
+  assert.equal(nonEmailMdCalls, 1);
+  await plainHarness.adapter.stop();
 });

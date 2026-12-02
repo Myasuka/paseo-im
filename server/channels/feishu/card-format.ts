@@ -241,6 +241,14 @@ export function sanitizeFeishuPlainText(text: string): string {
     .trim();
 }
 
+const EMAIL_AUDIT_RE = /([A-Za-z0-9._%+-]+)@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})/g;
+
+/** Replace `@` in email-like patterns with `[at]` so Feishu content audit (230028) passes on retry. */
+export function maskFeishuAuditSensitiveText(text: string): string {
+  if (!text || !text.includes("@")) return text;
+  return text.replace(EMAIL_AUDIT_RE, "$1[at]$2");
+}
+
 /** Derive a clean Card 2.0 header title from connection name. */
 export function resolveCardTitle(connectionName?: string): string {
   const stripped = (connectionName ?? "")

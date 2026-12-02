@@ -10,7 +10,7 @@ import { CHANNEL_SPECS, SECRET_KEYS } from "../shared/channels.ts";
 import { CHANNEL_IDS, type ChannelId } from "../shared/model.ts";
 import { imSettings, type ImSettings } from "../shared/settings.ts";
 import { inspectLinkedAgent } from "./agents.ts";
-import { Bridge } from "./bridge.ts";
+import { Bridge, sanitizeErrorSummary } from "./bridge.ts";
 import { BotsContractLoader } from "./bots-contract.ts";
 import { connectLocalDaemon, type DaemonConnection } from "./daemon.ts";
 import { DeferredRegistry } from "./deferred.ts";
@@ -719,7 +719,12 @@ export class Manager {
     if (!turnId || outcome.kind !== "completed") return;
     for (const [id, entry] of this.active.entries()) {
       if (!this.ready.has(id)) continue;
-      await entry.bridge.onAutonomousTurnCompleted(agentId, turnId).catch(() => {});
+      await entry.bridge.onAutonomousTurnCompleted(agentId, turnId).catch((error: unknown) => {
+        const conn = this.registry.get(id);
+        const scope = conn ? `${conn.channel}/${conn.name}` : id;
+        const sanitized = sanitizeErrorSummary(error, "未知异常");
+        console.warn(`[paseo-im ${scope}] 自发回合完成回调处理异常（agentId=${agentId}, turnId=${turnId}）：${sanitized}`);
+      });
     }
   }
 

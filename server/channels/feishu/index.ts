@@ -48,8 +48,10 @@ import {
   CARD_MAX_BYTES as FORMAT_CARD_MAX_BYTES,
   extractCardMarkdown,
   looksLikeFeishuMarkdown,
+  maskFeishuAuditSensitiveText,
   sanitizeFeishuPlainText,
 } from "./card-format.ts";
+export { maskFeishuAuditSensitiveText } from "./card-format.ts";
 
 export type FeishuConnection = Extract<Connection, { channel: "feishu" }>;
 
@@ -209,7 +211,7 @@ export interface LarkClientLike {
       };
     };
   };
-  cardkit: {
+  cardkit?: {
     v1: {
       card: {
         create(payload: {
@@ -351,11 +353,24 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function descriptionOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  const data = (error as { response?: { data?: unknown } } | null)?.response?.data;
+  const providerMsg = isRecord(data) ? (nonEmpty(data.msg) ?? nonEmpty(data.message)) : null;
+  if (error instanceof Error) {
+    const base = nonEmpty(error.message);
+    if (providerMsg && base && !base.includes(providerMsg)) {
+      return `${base}: ${providerMsg}`;
+    }
+    return base ?? providerMsg ?? String(error);
+  }
+  if (isRecord(error)) {
+    return nonEmpty(error.message) ?? nonEmpty(error.msg) ?? providerMsg ?? String(error);
+  }
+  return String(error);
 }
 
 /** 权限类错误码（任务约定 40999/99991663/99991661 + 文案匹配）。 */
 const PERMISSION_CODES = new Set([40999, 99991663, 99991661, 99991672, 230027, 234043]);
+const FEISHU_AUDIT_CODE = 230028;
 
 function extractProviderCode(error: unknown): number | null {
   const response = (error as { response?: { data?: unknown } } | null)?.response?.data;
@@ -371,6 +386,12 @@ function isPermissionFailure(code: number | null, message: string): boolean {
   return /permission|权限/i.test(message);
 }
 
+function isAuditFailure(error: unknown): boolean {
+  if (extractProviderCode(error) === FEISHU_AUDIT_CODE) return true;
+  const desc = descriptionOf(error);
+  return /(?:错误码\s*|\bcode[:=\s]*)230028\b/i.test(desc) || /do NOT pass the audit/i.test(desc);
+}
+
 /** 统一包装成用户可读的中文错误；权限类错误给出补权限指引。 */
 function feishuError(operation: string, error: unknown): UserFacingError {
   if (error instanceof UserFacingError) return error;
@@ -380,6 +401,11 @@ function feishuError(operation: string, error: unknown): UserFacingError {
   if (isPermissionFailure(code, message)) {
     return new UserFacingError(
       `飞书${operation}失败${codeNote}：${message}。请在飞书开放平台为应用开通所需权限（如 im:message、im:resource、cardkit 卡片读写），并重新发布应用版本。`,
+    );
+  }
+  if (code === FEISHU_AUDIT_CODE || /do NOT pass the audit/i.test(message)) {
+    return new UserFacingError(
+      `飞书${operation}未通过内容审计${codeNote || `（错误码 ${FEISHU_AUDIT_CODE}）`}：${message}`,
     );
   }
   return new UserFacingError(`飞书${operation}失败${codeNote}：${message}`);
@@ -765,7 +791,8 @@ export class FeishuAdapter implements ChannelAdapter {
     let cardId: string | null = null;
     let messageId: string | undefined;
     const client = this.#client;
-    if (client) {
+    const cardApi = client?.cardkit?.v1?.card;
+    if (client && typeof cardApi?.create === "function") {
       try {
         const initialCard = buildProgressCard(
           { elapsedSeconds: 0, activeLabel: "正在处理…", steps: [] },
@@ -773,7 +800,7 @@ export class FeishuAdapter implements ChannelAdapter {
         );
         const created = unwrap(
           "创建进度卡片",
-          await client.cardkit.v1.card.create({
+          await cardApi.create({
             data: { type: "card_json", data: JSON.stringify(initialCard) },
           }),
         );
@@ -1373,6 +1400,30 @@ export class FeishuAdapter implements ChannelAdapter {
     text: string;
     progress?: StreamProgressUpdate | null;
   }): Promise<string | undefined> {
+    try {
+      return await this.#deliverChunkOnce(params, true);
+    } catch (error) {
+      if (!isAuditFailure(error)) throw error;
+      const maskedText = maskFeishuAuditSensitiveText(params.text);
+      if (maskedText === params.text) throw error;
+      this.#ctx.log(
+        "warn",
+        `飞书消息触发内容审计拦截（230028），已脱敏敏感格式并重试投递：${descriptionOf(error)}`,
+      );
+      return await this.#deliverChunkOnce({ ...params, text: maskedText }, false);
+    }
+  }
+
+  async #deliverChunkOnce(
+    params: {
+      chatId: string;
+      threadId?: string;
+      replyToId?: string;
+      text: string;
+      progress?: StreamProgressUpdate | null;
+    },
+    rethrowOnAudit: boolean,
+  ): Promise<string | undefined> {
     if (looksLikeFeishuMarkdown(params.text)) {
       const card = buildAnswerCard(params.text, {
         connectionName: this.#ctx.config.name,
@@ -1380,6 +1431,35 @@ export class FeishuAdapter implements ChannelAdapter {
       });
       const cardJson = JSON.stringify(card);
       if (Buffer.byteLength(cardJson, "utf8") <= CARD_MAX_BYTES) {
+        const cardApi = this.#client?.cardkit?.v1?.card;
+        const cardCreator = cardApi?.create;
+        if (typeof cardCreator === "function") {
+          try {
+            const created = unwrap(
+              "创建卡片",
+              await cardCreator
+                .call(cardApi, { data: { type: "card_json", data: cardJson } })
+                .catch((err: unknown) => {
+                  throw feishuError("创建卡片", err);
+                }),
+            );
+            const cardId = nonEmpty(created.data?.card_id);
+            if (!cardId) {
+              throw new UserFacingError("飞书创建卡片未返回 card_id。");
+            }
+            return await this.#deliver(
+              params.chatId,
+              params.threadId,
+              params.replyToId,
+              "interactive",
+              JSON.stringify({ type: "card", data: { card_id: cardId } }),
+            );
+          } catch (error) {
+            const wrapped = isAuditFailure(error) ? feishuError("创建卡片", error) : error;
+            if (rethrowOnAudit && isAuditFailure(wrapped)) throw wrapped;
+            this.#ctx.log("warn", `飞书 CardKit 卡片发送失败，回退直发卡片：${descriptionOf(error)}`);
+          }
+        }
         try {
           return await this.#deliver(
             params.chatId,
@@ -1389,6 +1469,7 @@ export class FeishuAdapter implements ChannelAdapter {
             cardJson,
           );
         } catch (error) {
+          if (rethrowOnAudit && isAuditFailure(error)) throw error;
           this.#ctx.log("warn", `飞书富文本卡片发送失败，降级为纯文本：${descriptionOf(error)}`);
         }
       }
@@ -1491,9 +1572,14 @@ export class FeishuAdapter implements ChannelAdapter {
     if (Buffer.byteLength(json, "utf8") > CARD_MAX_BYTES) return false;
     try {
       const client = this.#requireClient();
+      const cardApi = client.cardkit?.v1?.card;
+      if (typeof cardApi?.update !== "function") {
+        record.broken = true;
+        return false;
+      }
       unwrap(
         "更新进度卡片",
-        await client.cardkit.v1.card.update({
+        await cardApi.update({
           path: { card_id: record.cardId },
           data: {
             card: { type: "card_json", data: json },

@@ -74,6 +74,63 @@ export function messageIdentity(connectionId: string, messageId: string): string
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+const MAILTO_PATTERN = /mailto:[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/gi;
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
+
+/** 脱敏错误消息中的邮箱与多余空白，避免敏感地址写入日志或提示。 */
+export function sanitizeErrorSummary(error: unknown, fallback = "发送异常"): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return (
+    raw
+      .replace(MAILTO_PATTERN, "[邮箱已脱敏]")
+      .replace(EMAIL_PATTERN, "[邮箱已脱敏]")
+      .replace(/\s+/g, " ")
+      .trim() || fallback
+  );
+}
+
+type RedactSegment = { text: string; redacted: boolean };
+
+function applyForbiddenReplacements(segments: RedactSegment[], sortedForbidden: readonly string[]): RedactSegment[] {
+  let current = segments;
+  for (const target of sortedForbidden) {
+    const next: RedactSegment[] = [];
+    for (const seg of current) {
+      if (seg.redacted || !seg.text.includes(target)) {
+        next.push(seg);
+        continue;
+      }
+      const parts = seg.text.split(target);
+      for (let i = 0; i < parts.length; i += 1) {
+        if (parts[i]) next.push({ text: parts[i]!, redacted: false });
+        if (i < parts.length - 1) next.push({ text: "[正文已省略]", redacted: true });
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
+/** 脱敏自发回合投递异常文案，确保正文与邮箱不会经日志或兜底提示泄露。 */
+function sanitizeAutonomousErrorReason(error: unknown, forbiddenTexts: readonly string[]): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const candidates = new Set<string>();
+  for (const text of forbiddenTexts) {
+    if (text.trim().length === 0) continue;
+    candidates.add(text);
+    const collapsed = text.replace(/\s+/g, " ").trim();
+    if (collapsed.length > 0) candidates.add(collapsed);
+  }
+  const sorted = [...candidates].sort((a, b) => b.length - a.length);
+  if (sorted.length === 0) {
+    return sanitizeErrorSummary(raw, "发送异常");
+  }
+  const pass1 = applyForbiddenReplacements([{ text: raw, redacted: false }], sorted);
+  const normalized = pass1.map((seg) => (seg.redacted ? seg : { text: seg.text.replace(/\s+/g, " "), redacted: false }));
+  const pass2 = applyForbiddenReplacements(normalized, sorted);
+  return sanitizeErrorSummary(pass2.map((seg) => seg.text).join(""), "发送异常");
+}
+
 export class Bridge {
   private readonly deps: BridgeDeps;
   private readonly router: Router;
@@ -1371,17 +1428,55 @@ export class Bridge {
       }
 
       const finalText = await this.appendPendingProposals({ conversationKey, agentId }, rawAnswer);
-      const adapter = this.deps.adapter();
-      const chunks = splitChunks(finalText, adapter.capabilities.maxChunkChars);
-      for (const chunk of chunks) {
-        const sent = await adapter.sendText({
-          chatId: target.chatId,
-          threadId: target.threadId,
-          text: chunk,
-        });
-        if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
+      const attemptedChunks: string[] = [];
+      try {
+        const adapter = this.deps.adapter();
+        const chunks = splitChunks(finalText, adapter.capabilities.maxChunkChars);
+        for (const chunk of chunks) {
+          if (chunks.length > 1 && chunk.trim().length >= 8) {
+            attemptedChunks.push(chunk);
+          }
+          const sent = await adapter.sendText({
+            chatId: target.chatId,
+            threadId: target.threadId,
+            text: chunk,
+          });
+          if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
+        }
+        await recordSeen();
+      } catch (error) {
+        const forbidden = [finalText, rawAnswer, ...attemptedChunks];
+        let safeReason = sanitizeAutonomousErrorReason(error, forbidden);
+        if (this.sensitiveHit({ conversationKey, agentId }, safeReason)) {
+          safeReason = "内容受限";
+        }
+        this.deps.log(
+          "warn",
+          `自发回合结果回推失败（agentId=${agentId}, turnId=${turnId}, conv=${conversationKey}）：${safeReason}`,
+        );
+        if (this.deps.signal?.aborted) return;
+        const briefReason = safeReason.length > 120 ? `${safeReason.slice(0, 119)}…` : safeReason;
+        const fallbackNotice = `⚠️ 后台回合已完成，但自动回推结果失败（${briefReason}），请在 Paseo 中查看完整回复。`;
+        try {
+          const fallbackAdapter = this.deps.adapter();
+          const fallbackSent = await fallbackAdapter.sendText({
+            chatId: target.chatId,
+            threadId: target.threadId,
+            text: fallbackNotice,
+          });
+          if (fallbackSent.messageId) fallbackAdapter.rememberOwnMessage?.(fallbackSent.messageId);
+          await recordSeen();
+        } catch (fallbackError) {
+          let safeFallbackReason = sanitizeAutonomousErrorReason(fallbackError, [...forbidden, fallbackNotice]);
+          if (this.sensitiveHit({ conversationKey, agentId }, safeFallbackReason)) {
+            safeFallbackReason = "内容受限";
+          }
+          this.deps.log(
+            "warn",
+            `自发回合兜底提示发送失败（agentId=${agentId}, turnId=${turnId}, conv=${conversationKey}）：${safeFallbackReason}`,
+          );
+        }
       }
-      await recordSeen();
     } finally {
       this.inFlightAutonomousTurns.delete(turnId);
     }
