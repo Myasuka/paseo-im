@@ -78,6 +78,7 @@ const adapterStateSchema = z
     seen: z.array(z.string().min(1).max(128)).max(SEEN_CAP).default([]),
     own: z.array(z.string().min(1).max(128)).max(SEEN_CAP).default([]),
     reactions: z.record(z.string().min(1).max(160), z.string().min(1).max(128)).default({}),
+    threadRoots: z.record(z.string().min(1).max(256), z.string().min(1).max(256)).default({}),
   })
   .strict();
 
@@ -782,6 +783,8 @@ export class FeishuAdapter implements ChannelAdapter {
         replyToId: outbound.replyToId,
         text: outbound.caption,
       });
+    } else {
+      await this.#flushState();
     }
     return { messageId };
   }
@@ -817,6 +820,9 @@ export class FeishuAdapter implements ChannelAdapter {
         cardId = null;
         messageId = undefined;
         this.#ctx.log("warn", `飞书进度卡片创建失败，将直接发送最终回复：${descriptionOf(error)}`);
+      }
+      if (messageId) {
+        await this.#flushState();
       }
     }
     if (this.#streams.size >= STREAMS_CAP) {
@@ -1192,23 +1198,43 @@ export class FeishuAdapter implements ChannelAdapter {
     const rawThreadId = nonEmpty(message.thread_id);
     const rawMessageId = nonEmpty(message.message_id);
     const explicitRootId = nonEmpty(message.root_id);
+    let threadRootUpdated = false;
     if (rawThreadId && (explicitRootId || rawMessageId)) {
-      this.#rememberThreadRoot(rawThreadId, (explicitRootId ?? rawMessageId)!, Boolean(explicitRootId));
+      threadRootUpdated = this.#rememberThreadRoot(
+        rawThreadId,
+        (explicitRootId ?? rawMessageId)!,
+        Boolean(explicitRootId),
+      );
     }
     // 机器人/应用自身消息不 emit，防止监控机器人或自身回环触发群内 @ 死循环。
-    if (sender.sender_type === "app") return;
+    if (sender.sender_type === "app") {
+      if (threadRootUpdated) await this.#flushState();
+      return;
+    }
     const chatType = message.chat_type;
-    if (chatType !== "p2p" && chatType !== "group") return;
+    if (chatType !== "p2p" && chatType !== "group") {
+      if (threadRootUpdated) await this.#flushState();
+      return;
+    }
     const messageId = nonEmpty(message.message_id);
     const senderId =
       nonEmpty(sender.sender_id?.open_id) ??
       nonEmpty(sender.sender_id?.union_id) ??
       nonEmpty(sender.sender_id?.user_id);
-    if (this.#botOpenId !== null && senderId === this.#botOpenId) return;
+    if (this.#botOpenId !== null && senderId === this.#botOpenId) {
+      if (threadRootUpdated) await this.#flushState();
+      return;
+    }
     // p2p 用 open_id 作会话标识（发送时 receive_id_type=open_id），群聊用 chat_id。
     const chatId = chatType === "group" ? nonEmpty(message.chat_id) : senderId;
-    if (!messageId || !senderId || !chatId) return;
-    if (this.#seen.includes(messageId)) return;
+    if (!messageId || !senderId || !chatId) {
+      if (threadRootUpdated) await this.#flushState();
+      return;
+    }
+    if (this.#seen.includes(messageId)) {
+      if (threadRootUpdated) await this.#flushState();
+      return;
+    }
     pushCapped(this.#seen, messageId, SEEN_CAP);
 
     const parsed = parseJsonContent(message.content);
@@ -1269,19 +1295,23 @@ export class FeishuAdapter implements ChannelAdapter {
     this.#ctx.onMessage(normalized);
   }
 
-  #rememberThreadRoot(threadId: string, rootMessageId: string, isExplicitRoot = false): void {
+  #rememberThreadRoot(threadId: string, rootMessageId: string, isExplicitRoot = false): boolean {
     const tid = nonEmpty(threadId);
     const rid = nonEmpty(rootMessageId);
-    if (!tid || !rid) return;
+    if (!tid || !rid) return false;
     const existing = this.#threadRoots.get(tid);
     const resolved = existing && !isExplicitRoot ? existing : rid;
     if (existing !== undefined) {
       this.#threadRoots.delete(tid);
-    } else if (this.#threadRoots.size >= THREAD_ROOTS_CAP) {
-      const oldest = this.#threadRoots.keys().next().value;
-      if (oldest !== undefined) this.#threadRoots.delete(oldest);
+    } else {
+      while (this.#threadRoots.size >= THREAD_ROOTS_CAP) {
+        const oldest = this.#threadRoots.keys().next().value;
+        if (oldest === undefined) break;
+        this.#threadRoots.delete(oldest);
+      }
     }
     this.#threadRoots.set(tid, resolved);
+    return existing !== resolved;
   }
 
   async #fetchThreadContext(threadId: string, currentMessageId: string): Promise<string | undefined> {
@@ -1493,15 +1523,19 @@ export class FeishuAdapter implements ChannelAdapter {
     content: string,
   ): Promise<string | undefined> {
     const client = this.#requireClient();
+    const normalizedThreadId = nonEmpty(threadId) ?? undefined;
     let effectiveReplyToId = nonEmpty(replyToId) ?? undefined;
-    if (!effectiveReplyToId && threadId) {
-      effectiveReplyToId = this.#threadRoots.get(threadId);
+    if (normalizedThreadId && effectiveReplyToId) {
+      this.#rememberThreadRoot(normalizedThreadId, effectiveReplyToId, false);
+    }
+    if (!effectiveReplyToId && normalizedThreadId) {
+      effectiveReplyToId = this.#threadRoots.get(normalizedThreadId);
       if (!effectiveReplyToId && client.im.v1.message.list) {
         try {
           const listed = await client.im.v1.message.list({
             params: {
               container_id_type: "thread",
-              container_id: threadId,
+              container_id: normalizedThreadId,
               sort_type: "ByCreateTimeAsc",
               page_size: 1,
             },
@@ -1509,12 +1543,12 @@ export class FeishuAdapter implements ChannelAdapter {
           if (Number(listed?.code ?? 0) === 0) {
             const firstId = nonEmpty(listed.data?.items?.[0]?.message_id);
             if (firstId) {
-              this.#rememberThreadRoot(threadId, firstId, true);
+              this.#rememberThreadRoot(normalizedThreadId, firstId, true);
               effectiveReplyToId = firstId;
             }
           }
         } catch (error) {
-          this.#ctx.log("warn", `查询飞书话题首帖失败，将降级发送（thread=${threadId}）：${descriptionOf(error)}`);
+          this.#ctx.log("warn", `查询飞书话题首帖失败，将降级发送（thread=${normalizedThreadId}）：${descriptionOf(error)}`);
         }
       }
     }
@@ -1522,7 +1556,7 @@ export class FeishuAdapter implements ChannelAdapter {
       ? await client.im.v1.message
           .reply({
             path: { message_id: effectiveReplyToId },
-            data: { msg_type: msgType, content, ...(threadId ? { reply_in_thread: true } : {}) },
+            data: { msg_type: msgType, content, ...(normalizedThreadId ? { reply_in_thread: true } : {}) },
           })
           .catch((error: unknown) => {
             throw feishuError("回复消息", error);
@@ -1604,10 +1638,15 @@ export class FeishuAdapter implements ChannelAdapter {
       for (const [key, reactionId] of Object.entries(state?.reactions ?? {}).slice(-REACTIONS_CAP)) {
         this.#reactions.set(key, reactionId);
       }
+      this.#threadRoots.clear();
+      for (const [threadId, rootMessageId] of Object.entries(state?.threadRoots ?? {}).slice(-THREAD_ROOTS_CAP)) {
+        this.#threadRoots.set(threadId, rootMessageId);
+      }
     } catch (error) {
       this.#seen = [];
       this.#own = [];
       this.#reactions.clear();
+      this.#threadRoots.clear();
       this.#ctx.log("warn", `飞书适配器状态文件损坏，已重置去重记录：${descriptionOf(error)}`);
     }
   }
@@ -1616,7 +1655,10 @@ export class FeishuAdapter implements ChannelAdapter {
     const seen = [...this.#seen];
     const own = [...this.#own];
     const reactions = Object.fromEntries(this.#reactions);
-    await this.#writeChain.run(() => atomicWrite(this.#statePath, { version: 1, seen, own, reactions }));
+    const threadRoots = Object.fromEntries([...this.#threadRoots.entries()].slice(-THREAD_ROOTS_CAP));
+    await this.#writeChain.run(() =>
+      atomicWrite(this.#statePath, { version: 1, seen, own, reactions, threadRoots }),
+    );
   }
 
   #rememberOwn(messageId: string): void {

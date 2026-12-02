@@ -11,6 +11,7 @@ import {
   parseStopCommand,
   pollCompletedBotRoutines,
   resolveConversationChatTarget,
+  resolveThreadReplyToId,
   type BotProposal,
   type BotSettingsValues,
   type PluginRpcCaller,
@@ -1027,4 +1028,246 @@ test("pollCompletedBotRoutines 直接会话目标按 Bot 归属与共享账本�
 
   await Promise.all([stateA.drain(), stateB.drain(), stateC.drain(), stateD.drain(), soloState.drain()]);
   await rm(baseDir, { recursive: true, force: true });
+});
+
+test("resolveThreadReplyToId：按最早 createdAt 返回同话题已知 messageId，无线程或无记录返回 undefined", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-bots-reply-anchor-"));
+  const state = new StateStore(CONNECTION_ID, dataDir);
+  await state.load();
+
+  await state.mutate((draft) => {
+    const base = {
+      threadContext: null,
+      senderId: "ou_alice",
+      text: "消息",
+      routeKey: null,
+      agentId: "agent-1",
+      dispatch: "sent" as const,
+      after: null,
+      answer: "done",
+      delivery: "done" as const,
+      progressMessageId: null,
+      question: null,
+      questionReply: null,
+      failure: null,
+      deadlineAt: null,
+    };
+    // 故意先插入较晚消息，再插入较早消息，确保按 createdAt 升序而非插入序选取
+    draft.jobs.om_later = {
+      ...base,
+      messageId: "om_later",
+      conversationKey: "group:oc_chat1:omt_thread1",
+      chatId: "oc_chat1",
+      threadId: "omt_thread1",
+      createdAt: 2_000,
+      updatedAt: 2_000,
+    };
+    draft.jobs.om_earliest = {
+      ...base,
+      messageId: " om_earliest ",
+      conversationKey: "group:oc_chat1:omt_thread1",
+      chatId: "oc_chat1",
+      threadId: "omt_thread1",
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    };
+    draft.jobs.om_other_conv = {
+      ...base,
+      messageId: "om_other_conv",
+      conversationKey: "group:oc_chat2:omt_thread2",
+      chatId: "oc_chat2",
+      threadId: "omt_thread2",
+      createdAt: 500,
+      updatedAt: 500,
+    };
+  });
+
+  assert.equal(
+    resolveThreadReplyToId(state, {
+      chatId: "oc_chat1",
+      threadId: "omt_thread1",
+      conversationKey: "group:oc_chat1:omt_thread1",
+    }),
+    "om_earliest",
+  );
+  assert.equal(
+    resolveThreadReplyToId(state, {
+      chatId: "oc_chat2",
+      threadId: "omt_thread2",
+    }),
+    "om_other_conv",
+  );
+  assert.equal(resolveThreadReplyToId(state, { chatId: "oc_chat1" }), undefined);
+  assert.equal(resolveThreadReplyToId(state, { chatId: "oc_chat1", threadId: "   " }), undefined);
+  assert.equal(
+    resolveThreadReplyToId(state, {
+      chatId: "oc_chat1",
+      threadId: "omt_unknown",
+      conversationKey: "group:oc_chat1:omt_unknown",
+    }),
+    undefined,
+  );
+
+  await state.drain();
+  await rm(dataDir, { recursive: true, force: true });
+});
+
+test("pollCompletedBotRoutines：存在话题 job 时自动注入最早 replyToId，无匹配 job 时省略该属性", async () => {
+  const sharedRoot = await mkdtemp(join(tmpdir(), "paseo-bots-routine-anchors-"));
+  const dataDir = join(sharedRoot, "connections", CONNECTION_ID);
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(join(dataDir, "delivered-routines.json"), JSON.stringify({ version: 1, deliveredIds: [] }), "utf8");
+
+  const state = new StateStore(CONNECTION_ID, dataDir);
+  await state.load();
+  await state.mutate((draft) => {
+    draft.conversations["group:oc_bound:omt_bound"] = {
+      title: null,
+      agentId: "agent-bound-topic",
+      workspaceId: "wks-1",
+      updatedAt: 5_000,
+    };
+    const jobBase = {
+      threadContext: null,
+      senderId: "ou_alice",
+      text: "消息",
+      routeKey: null,
+      agentId: "agent-bound-topic",
+      dispatch: "sent" as const,
+      after: null,
+      answer: "ok",
+      delivery: "done" as const,
+      progressMessageId: null,
+      question: null,
+      questionReply: null,
+      failure: null,
+      deadlineAt: null,
+    };
+    draft.jobs.om_bound_2 = {
+      ...jobBase,
+      messageId: "om_bound_2",
+      conversationKey: "group:oc_bound:omt_bound",
+      chatId: "oc_bound",
+      threadId: "omt_bound",
+      createdAt: 2_000,
+      updatedAt: 2_000,
+    };
+    draft.jobs.om_bound_1 = {
+      ...jobBase,
+      messageId: "om_bound_1",
+      conversationKey: "group:oc_bound:omt_bound",
+      chatId: "oc_bound",
+      threadId: "omt_bound",
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    };
+    draft.jobs.om_direct_1 = {
+      ...jobBase,
+      agentId: null,
+      messageId: "om_direct_1",
+      conversationKey: "group:oc_direct:omt_direct_hit",
+      chatId: "oc_direct",
+      threadId: "omt_direct_hit",
+      createdAt: 1_500,
+      updatedAt: 1_500,
+    };
+  });
+
+  const pluginRpc = (async (_plugin: string, method: string) => {
+    if (method === "settings.bots.read") {
+      return {
+        status: "ready",
+        revision: "rev-1",
+        values: {
+          bots: [
+            {
+              id: "bot-anchor",
+              name: "锚点Bot",
+              routines: [
+                {
+                  id: "r-bound",
+                  name: "绑定话题",
+                  prompt: "p1",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-12-02T10:00:00.000Z" },
+                  resultsChatId: "agent-bound-topic",
+                  createdAt: "2026-12-02T09:00:00.000Z",
+                },
+                {
+                  id: "r-direct-hit",
+                  name: "直连有锚点",
+                  prompt: "p2",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-12-02T10:05:00.000Z" },
+                  resultsChatId: "group:oc_direct:omt_direct_hit",
+                  createdAt: "2026-12-02T09:05:00.000Z",
+                },
+                {
+                  id: "r-direct-miss",
+                  name: "直连无锚点",
+                  prompt: "p3",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-12-02T10:10:00.000Z" },
+                  resultsChatId: "group:oc_direct:omt_direct_miss",
+                  createdAt: "2026-12-02T09:10:00.000Z",
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (method === "bots.routines.status") {
+      const mkRun = (id: string, output: string) => ({
+        id,
+        trigger: "schedule",
+        scheduledFor: "2026-12-02T10:00:00.000Z",
+        startedAt: "2026-12-02T10:00:01.000Z",
+        endedAt: "2026-12-02T10:00:10.000Z",
+        status: "succeeded",
+        agentId: null,
+        output,
+        error: null,
+      });
+      return {
+        scheduler: true,
+        timeZone: "UTC",
+        error: null,
+        routines: {
+          "r-bound": { lastRunAt: "2026-12-02T10:00:10.000Z", runs: [mkRun("run-bound", "绑定输出")] },
+          "r-direct-hit": { lastRunAt: "2026-12-02T10:05:10.000Z", runs: [mkRun("run-hit", "命中直连输出")] },
+          "r-direct-miss": { lastRunAt: "2026-12-02T10:10:10.000Z", runs: [mkRun("run-miss", "未命中直连输出")] },
+        },
+      };
+    }
+    return {};
+  }) as PluginRpcCaller;
+
+  const delivered: { chatId: string; threadId?: string; replyToId?: string; text: string }[] = [];
+  const count = await pollCompletedBotRoutines({
+    config: { ...makeConnection(), name: "飞书 · 锚点Bot" },
+    state,
+    dataDir,
+    pluginRpc,
+    deliverText: async (target) => {
+      delivered.push(target);
+    },
+    log() {},
+  });
+
+  assert.equal(count, 3);
+  assert.equal(delivered[0]!.chatId, "oc_bound");
+  assert.equal(delivered[0]!.threadId, "omt_bound");
+  assert.equal(delivered[0]!.replyToId, "om_bound_1");
+
+  assert.equal(delivered[1]!.chatId, "oc_direct");
+  assert.equal(delivered[1]!.threadId, "omt_direct_hit");
+  assert.equal(delivered[1]!.replyToId, "om_direct_1");
+
+  assert.equal(delivered[2]!.chatId, "oc_direct");
+  assert.equal(delivered[2]!.threadId, "omt_direct_miss");
+  assert.equal(Object.hasOwn(delivered[2]!, "replyToId"), false);
+
+  await state.drain();
+  await rm(sharedRoot, { recursive: true, force: true });
 });

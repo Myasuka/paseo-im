@@ -11,13 +11,14 @@ import { CHANNEL_DEFINITIONS } from "../server/channels/registry.ts";
 import { createProgressSink } from "../server/progress.ts";
 import { Router } from "../server/routing.ts";
 import { AgentQueue } from "../server/queue.ts";
-import { StateStore } from "../server/state-store.ts";
+import { StateStore, jobSchema } from "../server/state-store.ts";
 import { DeferredRegistry } from "../server/deferred.ts";
 import { emptyPolicy, connectionSchema, type Connection, type Policy, type Target } from "../shared/config.ts";
 import { imSettings } from "../shared/settings.ts";
 import type { AdapterContext, ChannelAdapter } from "../server/channels/types.ts";
 import { decisionsPath, outboxPath, readWatermark } from "../server/bots-plus-outbox.ts";
 import { applyOwnerPairing, OwnerPairingBook } from "../server/owner-pairing.ts";
+import type { PluginRpcCaller } from "../server/paseo-bots-bridge.ts";
 import type { NormalizedMessage, OutboundText, SendResult } from "../shared/model.ts";
 import type { StreamProgressUpdate } from "../server/timeline-progress.ts";
 
@@ -1957,6 +1958,9 @@ test("onAutonomousTurnCompleted 安全边界：排除在途 Job、普通 IM 入�
 
   const handle = {
     id: AGENT_ID,
+    async refresh() {
+      return { agent: { id: AGENT_ID, labels: {} } };
+    },
     timeline: {
       refetch: async () => ({ epoch: "e1", entries: timelineEntries, error: null }),
     },
@@ -2126,6 +2130,9 @@ test("onAutonomousTurnCompleted 出站兜底：sendText 抛 230028 含邮箱与�
 
   const handle = {
     id: AGENT_ID,
+    async refresh() {
+      return { agent: { id: AGENT_ID, labels: {} } };
+    },
     timeline: {
       refetch: async () => ({ epoch: "e1", entries: timelineEntries, error: null }),
     },
@@ -2446,4 +2453,441 @@ test("Manager.onAgentTurnAfter：onAutonomousTurnCompleted 异常时记录脱敏
     await rm(root, { recursive: true, force: true });
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test("onAutonomousTurnCompleted 与 pollBotRoutines：有话题 job 记录时自动注入最早 replyToId（含异常兜底与多片分块）", async () => {
+  const sharedRoot = await mkdtemp(join(tmpdir(), "paseo-im-bridge-reply-anchor-"));
+  const dataDir = join(sharedRoot, "connections", CONNECTION_ID);
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(join(dataDir, "delivered-routines.json"), JSON.stringify({ version: 1, deliveredIds: [] }), "utf8");
+
+  const state = new StateStore(CONNECTION_ID, dataDir);
+  await state.load();
+  await state.mutate((draft) => {
+    draft.conversations["group:oc_auto_1:omt_auto_1"] = {
+      title: null,
+      agentId: AGENT_ID,
+      workspaceId: "ws-1",
+      updatedAt: 5_000,
+    };
+    draft.jobs.om_topic_later = jobSchema.parse({
+      messageId: "om_topic_later",
+      conversationKey: "group:oc_auto_1:omt_auto_1",
+      chatId: "oc_auto_1",
+      threadId: "omt_auto_1",
+      senderId: "ou_alice",
+      agentId: AGENT_ID,
+      delivery: "done",
+      createdAt: 2_000,
+      updatedAt: 2_000,
+    });
+    draft.jobs.om_topic_root = jobSchema.parse({
+      messageId: "om_topic_root",
+      conversationKey: "group:oc_auto_1:omt_auto_1",
+      chatId: "oc_auto_1",
+      threadId: "omt_auto_1",
+      senderId: "ou_alice",
+      agentId: AGENT_ID,
+      delivery: "done",
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+  });
+
+  const sent: OutboundText[] = [];
+  let failNextSend = false;
+  let timelineEntries: unknown[] = [];
+
+  const adapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "none",
+      markdown: "native",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 140,
+      threads: true,
+    },
+    async start() {},
+    async stop() {},
+    async sendText(outbound) {
+      if (failNextSend) {
+        failNextSend = false;
+        throw new Error("send blocked for fallback test");
+      }
+      sent.push(outbound);
+      return { messageId: `om_out_${sent.length}` };
+    },
+  };
+
+  const handle = {
+    id: AGENT_ID,
+    async refresh() {
+      return { agent: { id: AGENT_ID, labels: {} } };
+    },
+    timeline: {
+      refetch: async () => ({ epoch: "e1", entries: timelineEntries, error: null }),
+    },
+  };
+
+  const pluginRpc = (async (_plugin: string, method: string) => {
+    if (method === "settings.bots.read") {
+      return {
+        status: "ready",
+        revision: "rev-1",
+        values: {
+          bots: [
+            {
+              id: "bot-routine",
+              name: "巡检助手",
+              routines: [
+                {
+                  id: "r-anchored",
+                  name: "有锚点巡检",
+                  prompt: "check",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-12-02T10:00:00.000Z" },
+                  resultsChatId: AGENT_ID,
+                  createdAt: "2026-12-02T09:00:00.000Z",
+                },
+                {
+                  id: "r-unanchored",
+                  name: "无锚点巡检",
+                  prompt: "check2",
+                  enabled: true,
+                  schedule: { kind: "once", at: "2026-12-02T10:05:00.000Z" },
+                  resultsChatId: "group:oc_auto_2:omt_no_anchor",
+                  createdAt: "2026-12-02T09:05:00.000Z",
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (method === "bots.routines.status") {
+      return {
+        scheduler: true,
+        timeZone: "UTC",
+        error: null,
+        routines: {
+          "r-anchored": {
+            lastRunAt: "2026-12-02T10:00:10.000Z",
+            runs: [
+              {
+                id: "run-anchored-1",
+                trigger: "schedule",
+                scheduledFor: "2026-12-02T10:00:00.000Z",
+                startedAt: "2026-12-02T10:00:01.000Z",
+                endedAt: "2026-12-02T10:00:10.000Z",
+                status: "succeeded",
+                agentId: null,
+                output: "长巡检结论".repeat(35),
+                error: null,
+              },
+            ],
+          },
+          "r-unanchored": {
+            lastRunAt: "2026-12-02T10:05:10.000Z",
+            runs: [
+              {
+                id: "run-unanchored-1",
+                trigger: "schedule",
+                scheduledFor: "2026-12-02T10:05:00.000Z",
+                startedAt: "2026-12-02T10:05:01.000Z",
+                endedAt: "2026-12-02T10:05:10.000Z",
+                status: "succeeded",
+                agentId: null,
+                output: "短结论",
+                error: null,
+              },
+            ],
+          },
+        },
+      };
+    }
+    return {};
+  }) as PluginRpcCaller;
+
+  const cfg = {
+    ...connection(null),
+    channel: "feishu" as const,
+    name: "飞书 · 巡检助手",
+  } as Connection;
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => cfg,
+      adapter: () => adapter,
+      state,
+      queue: new AgentQueue(),
+      daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track() {}, resolve() {} },
+      signal: new AbortController().signal,
+      log: () => {},
+      dataDir,
+      sharedDataDir: sharedRoot,
+      pluginRpc,
+    },
+    new Router(async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi),
+  );
+
+  // 1) onAutonomousTurnCompleted 正常推回带上最早 replyToId
+  timelineEntries = [
+    { turnId: "turn-anchored-ok", seqEnd: 1, item: { type: "user_message", text: '<paseo-system kind="heartbeat">ping</paseo-system>' } },
+    { turnId: "turn-anchored-ok", seqEnd: 2, item: { type: "assistant_message", text: "正常自发回复" } },
+  ];
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-anchored-ok");
+  assert.deepEqual(sent[0], {
+    chatId: "oc_auto_1",
+    threadId: "omt_auto_1",
+    replyToId: "om_topic_root",
+    text: "正常自发回复",
+  });
+
+  // 2) onAutonomousTurnCompleted 异常兜底提示同样带上 replyToId
+  timelineEntries = [
+    { turnId: "turn-anchored-fb", seqEnd: 3, item: { type: "user_message", text: '<paseo-system kind="heartbeat">ping2</paseo-system>' } },
+    { turnId: "turn-anchored-fb", seqEnd: 4, item: { type: "assistant_message", text: "触发回退的正文" } },
+  ];
+  failNextSend = true;
+  await bridge.onAutonomousTurnCompleted(AGENT_ID, "turn-anchored-fb");
+  assert.equal(sent[1]!.chatId, "oc_auto_1");
+  assert.equal(sent[1]!.threadId, "omt_auto_1");
+  assert.equal(sent[1]!.replyToId, "om_topic_root");
+  assert.match(sent[1]!.text, /后台回合已完成/);
+
+  // 3) pollBotRoutines 透传 replyToId 到每个分片；无锚点话题省略 replyToId
+  sent.length = 0;
+  await bridge.pollBotRoutines();
+  const anchoredChunks = sent.filter((item) => item.chatId === "oc_auto_1");
+  const unanchoredChunks = sent.filter((item) => item.chatId === "oc_auto_2");
+  assert.ok(anchoredChunks.length >= 2);
+  assert.ok(anchoredChunks.every((item) => item.threadId === "omt_auto_1" && item.replyToId === "om_topic_root"));
+  assert.ok(unanchoredChunks.length >= 1);
+  assert.ok(unanchoredChunks.every((item) => item.threadId === "omt_no_anchor" && !Object.hasOwn(item, "replyToId")));
+
+  await state.drain();
+  await rm(sharedRoot, { recursive: true, force: true });
+});
+
+test("Bridge.handle 与 Bridge.deliver：话题内无效表单回复、流式多分片续发、超时与异常兜底均保留 replyToId", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-topic-fallbacks-"));
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  const queue = new AgentQueue();
+  const deferred = new DeferredRegistry({ sweep: async () => false, intervalMs: 60_000 });
+  const controller = new AbortController();
+  const sent: OutboundText[] = [];
+
+  let abandonResult = true;
+  const streamAdapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "stream",
+      markdown: "native",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 40,
+      threads: true,
+    },
+    async start() {},
+    async stop() {},
+    async sendText(outbound) {
+      sent.push(outbound);
+      return { messageId: `om_sent_${sent.length}` };
+    },
+    async streamStart() {
+      return { streamId: "stream-topic-1" };
+    },
+    async streamUpdate() {},
+    async streamFinish() {
+      return { messageId: "om_stream_card_1" };
+    },
+    async streamAbandon() {
+      return abandonResult;
+    },
+  };
+
+  let waitMode: "long" | "error" | "hang" = "long";
+  const handle = {
+    id: AGENT_ID,
+    async refresh() {
+      return {
+        agent: {
+          id: AGENT_ID,
+          status: "idle",
+          archivedAt: null,
+          activeTurn: false,
+          workspaceId: "ws-1",
+          cwd: "/tmp",
+          pendingPermissions: null,
+        },
+      };
+    },
+    async send() {},
+    waitForFinish: async () => {
+      if (waitMode === "error") {
+        return { status: "error", final: null, error: "模拟执行报错", lastMessage: null };
+      }
+      if (waitMode === "hang") {
+        return await Promise.withResolvers<unknown>().promise;
+      }
+      return { status: "idle", final: null, error: null, lastMessage: "分片".repeat(45) };
+    },
+    async respondToPermission() {},
+    timeline: { refetch: async () => ({ epoch: "e1", entries: [], error: null }) },
+  };
+
+  const cfg = connectionSchema.parse({
+    id: CONNECTION_ID,
+    channel: "feishu",
+    name: "飞书",
+    enabled: true,
+    target: null,
+    groupTarget: { kind: "agent", agentId: AGENT_ID, sharedHistory: true },
+    policy: { ...emptyPolicy(), groupUsers: "everyone", groupAdmission: "everyone", invocation: "mentions" },
+    bindings: {},
+    revision: 0,
+    appId: "cli_test_1",
+  }) as Connection;
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => cfg,
+      adapter: () => streamAdapter,
+      state,
+      queue,
+      daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track: (id) => deferred.track(id), resolve: (id) => deferred.resolve(id) },
+      signal: controller.signal,
+      log: () => {},
+    },
+    new Router(async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi),
+  );
+
+  // 1) 无效表单回答提示保留 replyToId
+  await state.mutate((draft) => {
+    draft.jobs.om_q_source = jobSchema.parse({
+      messageId: "om_q_source",
+      conversationKey: "group:oc_topic_group:omt_topic_q",
+      chatId: "oc_topic_group",
+      threadId: "omt_topic_q",
+      senderId: "user-1",
+      agentId: AGENT_ID,
+      question: {
+        requestId: "req-topic-invalid",
+        fields: [
+          { header: "选择", text: "选哪个", options: ["A", "B"] },
+          { header: "备注", text: "补充说明", options: [] },
+        ],
+        messageId: "om_q_card_1",
+        notified: true,
+        status: "pending",
+      },
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+  });
+  await bridge.handle(
+    dmMessage({
+      channel: "feishu",
+      kind: "group",
+      chatId: "oc_topic_group",
+      threadId: "omt_topic_q",
+      messageId: "om_q_invalid_ans",
+      text: "无法解析的答案",
+      replyTo: { id: "om_q_card_1" },
+      trigger: { mention: true, replyToBot: false, command: false },
+    }),
+  );
+  assert.deepEqual(sent[0], {
+    chatId: "oc_topic_group",
+    threadId: "omt_topic_q",
+    replyToId: "om_q_invalid_ans",
+    text: "回答格式无法解析：请回复选项序号或按提示逐行回答。",
+  });
+
+  // 2) streamFinish 已就地替换首片，话题内后续分片仍保留 replyToId: job.messageId
+  sent.length = 0;
+  waitMode = "long";
+  await bridge.handle(
+    dmMessage({
+      channel: "feishu",
+      kind: "group",
+      chatId: "oc_topic_group",
+      threadId: "omt_topic_chunk",
+      messageId: "om_chunk_msg_1",
+      text: "给我长回答",
+      trigger: { mention: true, replyToBot: false, command: false },
+    }),
+  );
+  await queue.idle();
+  assert.ok(sent.length >= 2);
+  assert.ok(
+    sent.every((out) => out.chatId === "oc_topic_group" && out.threadId === "omt_topic_chunk" && out.replyToId === "om_chunk_msg_1"),
+  );
+
+  // 3) 常规异常且 !abandonedInPlace 时兜底文本保留 replyToId
+  sent.length = 0;
+  abandonResult = false;
+  waitMode = "error";
+  await bridge.handle(
+    dmMessage({
+      channel: "feishu",
+      kind: "group",
+      chatId: "oc_topic_group",
+      threadId: "omt_topic_err",
+      messageId: "om_err_msg_1",
+      text: "触发报错",
+      trigger: { mention: true, replyToBot: false, command: false },
+    }),
+  );
+  await queue.idle();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.chatId, "oc_topic_group");
+  assert.equal(sent[0]!.threadId, "omt_topic_err");
+  assert.equal(sent[0]!.replyToId, "om_err_msg_1");
+  assert.match(sent[0]!.text, /模拟执行报错/);
+
+  // 4) DeferredTimeoutError 且 !abandonedInPlace 时超时提示保留 replyToId
+  sent.length = 0;
+  waitMode = "hang";
+  await bridge.handle(
+    dmMessage({
+      channel: "feishu",
+      kind: "group",
+      chatId: "oc_topic_group",
+      threadId: "omt_topic_to",
+      messageId: "om_to_msg_1",
+      text: "触发超时",
+      trigger: { mention: true, replyToBot: false, command: false },
+    }),
+  );
+  for (let i = 0; i < 200 && state.job("om_to_msg_1")?.dispatch !== "sent"; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(() => resolve()));
+  }
+  t.mock.timers.tick(31 * 60_000);
+  await queue.run(`conversation:${CONNECTION_ID}:group:oc_topic_group:omt_topic_to`, async () => {});
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.chatId, "oc_topic_group");
+  assert.equal(sent[0]!.threadId, "omt_topic_to");
+  assert.equal(sent[0]!.replyToId, "om_to_msg_1");
+  assert.match(sent[0]!.text, /等待模型回复超时/);
+
+  controller.abort();
+  await queue.idle();
+  await state.drain();
+  await rm(root, { recursive: true, force: true });
+  deferred.stop();
 });

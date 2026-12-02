@@ -23,6 +23,7 @@ import {
   readPendingProposalsForAgent,
   readProposalsMap,
   resolveConversationChatTarget,
+  resolveThreadReplyToId,
   type PluginRpcCaller,
 } from "./paseo-bots-bridge.ts";
 import { AgentQueue } from "./queue.ts";
@@ -383,6 +384,7 @@ export class Bridge {
             .sendText({
               chatId: message.chatId,
               threadId: message.threadId,
+              ...(message.threadId ? { replyToId: message.messageId } : {}),
               text: "回答格式无法解析：请回复选项序号或按提示逐行回答。",
             })
             .catch(() => {});
@@ -594,7 +596,7 @@ export class Bridge {
           chatId: job.chatId,
           threadId: job.threadId ?? undefined,
           text: chunk,
-          replyToId: replaced ? undefined : job.messageId,
+          replyToId: replaced && !job.threadId ? undefined : job.messageId,
         });
         if (sent.messageId) readAdapter().rememberOwnMessage?.(sent.messageId);
       }
@@ -621,6 +623,7 @@ export class Bridge {
             .sendText({
               chatId: job.chatId,
               threadId: job.threadId ?? undefined,
+              ...(job.threadId ? { replyToId: job.messageId } : {}),
               text: timeoutText,
             })
             .catch(() => {});
@@ -645,7 +648,12 @@ export class Bridge {
       state.updateJob(jobId, { failure: text });
       if (!abandonedInPlace) {
         await readAdapter()
-          .sendText({ chatId: job.chatId, threadId: job.threadId ?? undefined, text })
+          .sendText({
+            chatId: job.chatId,
+            threadId: job.threadId ?? undefined,
+            ...(job.threadId ? { replyToId: job.messageId } : {}),
+            text,
+          })
           .catch(() => {});
       }
     } finally {
@@ -1427,6 +1435,9 @@ export class Bridge {
         return;
       }
 
+      const replyToId = target.threadId
+        ? resolveThreadReplyToId(state, { chatId: target.chatId, threadId: target.threadId, conversationKey })
+        : undefined;
       const finalText = await this.appendPendingProposals({ conversationKey, agentId }, rawAnswer);
       const attemptedChunks: string[] = [];
       try {
@@ -1439,6 +1450,7 @@ export class Bridge {
           const sent = await adapter.sendText({
             chatId: target.chatId,
             threadId: target.threadId,
+            ...(replyToId ? { replyToId } : {}),
             text: chunk,
           });
           if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
@@ -1462,6 +1474,7 @@ export class Bridge {
           const fallbackSent = await fallbackAdapter.sendText({
             chatId: target.chatId,
             threadId: target.threadId,
+            ...(replyToId ? { replyToId } : {}),
             text: fallbackNotice,
           });
           if (fallbackSent.messageId) fallbackAdapter.rememberOwnMessage?.(fallbackSent.messageId);
@@ -1496,11 +1509,16 @@ export class Bridge {
         pluginRpc: this.deps.pluginRpc,
         daemon: () => this.deps.daemon(),
         log: this.deps.log,
-        deliverText: async ({ chatId, threadId, text }) => {
+        deliverText: async ({ chatId, threadId, replyToId, text }) => {
           const adapter = this.deps.adapter();
           const chunks = splitChunks(text, adapter.capabilities.maxChunkChars);
           for (const chunk of chunks) {
-            const sent = await adapter.sendText({ chatId, threadId, text: chunk });
+            const sent = await adapter.sendText({
+              chatId,
+              threadId,
+              ...(replyToId ? { replyToId } : {}),
+              text: chunk,
+            });
             if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
           }
         },

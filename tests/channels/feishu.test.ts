@@ -2,7 +2,7 @@
  * 不触真实 SDK 与网络，无真实定时等待——重连用注入的 1ms 退避 + 短 sleep。 */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1539,4 +1539,241 @@ test("sendText & streamFinish：230028 内容审计拦截自动脱敏邮箱并�
   );
   assert.equal(nonEmailMdCalls, 1);
   await plainHarness.adapter.stop();
+});
+
+test("话题首帖持久化：跨重启后遇 230027 无权限仍经 message.reply + reply_in_thread: true 投递", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "feishu-test-thread-persist-"));
+  try {
+    const first = await createHarness({ dataDir });
+    await first.adapter.start();
+
+    // 1) 普通入站话题消息（显式 root_id）
+    await first.dispatcher.emit(
+      groupEvent("om_in_user_1", {
+        thread_id: "omt_persist_user",
+        root_id: "om_root_user",
+        content: JSON.stringify({ text: "话题首轮提问" }),
+      }),
+    );
+
+    // 2) 同群其他应用消息（sender_type === "app"），应记录 thread_id -> root_id 并立即落盘
+    await first.dispatcher.emit(
+      groupEvent(
+        "om_in_app_1",
+        {
+          thread_id: "omt_persist_app",
+          root_id: "om_root_app",
+          content: JSON.stringify({ text: "监控告警" }),
+        },
+        { sender_type: "app", sender_id: { open_id: "ou_other_app" } },
+      ),
+    );
+    assert.equal(first.received.length, 1);
+
+    // 3) 先以临时 message_id 记入无 root_id 话题，随后同 message_id 携带显式 root_id 重放时应升级并落盘
+    await first.dispatcher.emit(
+      groupEvent("om_upgrade_dup", {
+        thread_id: "omt_persist_upgrade",
+        content: JSON.stringify({ text: "无 root_id 首次事件" }),
+      }),
+    );
+    await first.dispatcher.emit(
+      groupEvent("om_upgrade_dup", {
+        thread_id: "omt_persist_upgrade",
+        root_id: "om_root_upgraded",
+        content: JSON.stringify({ text: "无 root_id 首次事件" }),
+      }),
+    );
+
+    await first.adapter.stop();
+
+    const persisted = JSON.parse(await readFile(statePath(dataDir), "utf8")) as {
+      version: number;
+      threadRoots?: Record<string, string>;
+    };
+    assert.equal(persisted.version, 1);
+    assert.deepEqual(persisted.threadRoots, {
+      omt_persist_user: "om_root_user",
+      omt_persist_app: "om_root_app",
+      omt_persist_upgrade: "om_root_upgraded",
+    });
+
+    // 重建适配器实例模拟进程重启 / 插件热重载，且 im.v1.message.list 返回飞书 230027 无权限错
+    const second = await createHarness({ dataDir });
+    second.lark.listError = Object.assign(
+      new Error("Request failed with status code 400: Lack of necessary permissions, ext=need scope: im:message.group_msg"),
+      {
+        response: {
+          status: 400,
+          data: {
+            code: 230027,
+            msg: "Lack of necessary permissions, ext=need scope: im:message.group_msg",
+          },
+        },
+      },
+    );
+    await second.adapter.start();
+
+    await second.adapter.sendText({
+      chatId: "oc_group1",
+      threadId: "omt_persist_user",
+      text: "重启后异步回调结果",
+    });
+    await second.adapter.sendText({
+      chatId: "oc_group1",
+      threadId: "omt_persist_app",
+      text: "跟帖其他应用话题",
+    });
+    const { streamId } = await second.adapter.streamStart!("oc_group1", "omt_persist_upgrade");
+    await second.adapter.streamFinish!(streamId, "重启后流式卡片");
+
+    assert.equal(second.lark.creates.length, 0);
+    assert.equal(second.lark.listCalls.length, 0);
+    assert.equal(second.lark.replies.length, 3);
+    assert.deepEqual(
+      second.lark.replies.map((r) => ({ message_id: r.message_id, reply_in_thread: r.reply_in_thread })),
+      [
+        { message_id: "om_root_user", reply_in_thread: true },
+        { message_id: "om_root_app", reply_in_thread: true },
+        { message_id: "om_root_upgraded", reply_in_thread: true },
+      ],
+    );
+
+    // 未知话题且 message.list 报 230027 时记录警告并降级走 message.create，不抛错
+    await second.adapter.sendText({
+      chatId: "oc_group1",
+      threadId: "omt_never_seen",
+      text: "未知话题降级发送",
+    });
+    assert.equal(second.lark.listCalls.length, 1);
+    assert.equal(second.lark.creates.length, 1);
+    assert.ok(second.logs.some((line) => line.includes("230027") || line.includes("查询飞书话题首帖失败")));
+
+    await second.adapter.stop();
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("话题首帖持久化：兼容缺省 threadRoots 的旧版状态文件、出站 replyToId 回填落盘与 500 上限", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "feishu-test-thread-legacy-"));
+  try {
+    // 1) 写入不含 threadRoots 字段的旧版 feishu-state.json
+    await writeFile(
+      statePath(dataDir),
+      JSON.stringify({
+        version: 1,
+        seen: ["om_legacy_seen"],
+        own: ["om_legacy_own"],
+        reactions: { "om_r_old:Typing": "re_old" },
+      }),
+      "utf8",
+    );
+
+    const first = await createHarness({ dataDir });
+    await first.adapter.start();
+    assert.equal(first.adapter.isOwnMessage!("om_legacy_own"), true);
+    await first.dispatcher.emit(dmEvent("om_legacy_seen"));
+    assert.equal(first.received.length, 0);
+
+    // 2) sendText / streamStart / sendMedia（无 caption）携带 threadId + replyToId 均自动回填并落盘
+    await first.adapter.sendText({
+      chatId: "oc_group1",
+      threadId: "omt_out_text",
+      replyToId: "om_anchor_text",
+      text: "文本回填首帖",
+    });
+    // 同一话题传入后续不同 replyToId（非显式 root）不得覆盖原有锚点
+    await first.adapter.sendText({
+      chatId: "oc_group1",
+      threadId: "omt_out_text",
+      replyToId: "om_later_followup",
+      text: "不应覆盖原锚点",
+    });
+
+    const { streamId } = await first.adapter.streamStart!("oc_group1", "omt_out_stream", "om_anchor_stream");
+    const afterStreamStart = JSON.parse(await readFile(statePath(dataDir), "utf8")) as {
+      own: string[];
+      threadRoots?: Record<string, string>;
+    };
+    assert.equal(afterStreamStart.threadRoots?.omt_out_stream, "om_anchor_stream");
+    assert.ok(afterStreamStart.own.includes("om_reply_3"));
+    await first.adapter.streamFinish!(streamId, "流式卡片结束");
+
+    const imgPath = join(dataDir, "chart.png");
+    await writeFile(imgPath, Buffer.from("png-bytes"));
+    await first.adapter.sendMedia!({
+      chatId: "oc_group1",
+      threadId: "omt_out_media",
+      replyToId: "om_anchor_media",
+      kind: "image",
+      path: imgPath,
+    });
+    const afterMedia = JSON.parse(await readFile(statePath(dataDir), "utf8")) as {
+      own: string[];
+      threadRoots?: Record<string, string>;
+    };
+    assert.deepEqual(afterMedia.threadRoots, {
+      omt_out_text: "om_anchor_text",
+      omt_out_stream: "om_anchor_stream",
+      omt_out_media: "om_anchor_media",
+    });
+    assert.ok(afterMedia.own.includes("om_reply_4"));
+    await first.adapter.stop();
+
+    // 3) 重启后 message.list 报 230027，仅传 { chatId, threadId } 也能命中回填后的锚点
+    const second = await createHarness({ dataDir });
+    second.lark.listError = new Error("Lack of necessary permissions (230027)");
+    await second.adapter.start();
+    await second.adapter.sendText({
+      chatId: "oc_group1",
+      threadId: "omt_out_text",
+      text: "重启后命中回填锚点",
+    });
+    await second.adapter.sendText({
+      chatId: "oc_group1",
+      threadId: "omt_out_media",
+      text: "重启后命中媒体回填锚点",
+    });
+    assert.equal(second.lark.creates.length, 0);
+    assert.deepEqual(
+      second.lark.replies.map((r) => ({ message_id: r.message_id, reply_in_thread: r.reply_in_thread })),
+      [
+        { message_id: "om_anchor_text", reply_in_thread: true },
+        { message_id: "om_anchor_media", reply_in_thread: true },
+      ],
+    );
+    await second.adapter.stop();
+
+    // 4) 验证 THREAD_ROOTS_CAP = 500 上限裁剪
+    const oversizedRoots: Record<string, string> = {};
+    for (let i = 0; i < 505; i += 1) {
+      oversizedRoots[`omt_cap_${i}`] = `om_cap_root_${i}`;
+    }
+    await writeFile(
+      statePath(dataDir),
+      JSON.stringify({ version: 1, seen: [], own: [], reactions: {}, threadRoots: oversizedRoots }),
+      "utf8",
+    );
+    const capped = await createHarness({ dataDir });
+    await capped.adapter.start();
+    await capped.adapter.sendText({
+      chatId: "oc_group1",
+      threadId: "omt_cap_505",
+      replyToId: "om_cap_root_505",
+      text: "触发上限淘汰",
+    });
+    const afterCap = JSON.parse(await readFile(statePath(dataDir), "utf8")) as {
+      threadRoots: Record<string, string>;
+    };
+    const keys = Object.keys(afterCap.threadRoots);
+    assert.equal(keys.length, 500);
+    assert.equal(afterCap.threadRoots.omt_cap_0, undefined);
+    assert.equal(afterCap.threadRoots.omt_cap_5, undefined);
+    assert.equal(afterCap.threadRoots.omt_cap_6, "om_cap_root_6");
+    assert.equal(afterCap.threadRoots.omt_cap_505, "om_cap_root_505");
+    await capped.adapter.stop();
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
 });

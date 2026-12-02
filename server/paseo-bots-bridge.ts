@@ -591,11 +591,28 @@ export function resolveConversationChatTarget(
   return null;
 }
 
+export function resolveThreadReplyToId(
+  state: StateStore,
+  target: { chatId: string; threadId?: string; conversationKey?: string },
+): string | undefined {
+  const threadId = target.threadId?.trim();
+  if (!threadId) return undefined;
+  const matches = Object.values(state.get().jobs).filter(
+    (job) =>
+      Boolean(job.messageId?.trim()) &&
+      ((Boolean(target.conversationKey) && job.conversationKey === target.conversationKey) ||
+        (job.chatId === target.chatId && job.threadId === threadId)),
+  );
+  if (!matches.length) return undefined;
+  matches.sort((a, b) => a.createdAt - b.createdAt);
+  return matches[0]!.messageId.trim();
+}
+
 function mapAgentTargetsToChats(
   config: Connection,
   state: StateStore,
-): Map<string, { chatId: string; threadId?: string }[]> {
-  const map = new Map<string, { chatId: string; threadId?: string }[]>();
+): Map<string, { chatId: string; threadId?: string; conversationKey: string }[]> {
+  const map = new Map<string, { chatId: string; threadId?: string; conversationKey: string }[]>();
   const seen = new Set<string>();
   const add = (agentId: string | null | undefined, conversationKey: string) => {
     if (!agentId) return;
@@ -605,7 +622,7 @@ function mapAgentTargetsToChats(
     if (seen.has(dedupeKey)) return;
     seen.add(dedupeKey);
     const list = map.get(agentId) ?? [];
-    list.push(target);
+    list.push({ ...target, conversationKey });
     map.set(agentId, list);
   };
 
@@ -661,7 +678,7 @@ export async function pollCompletedBotRoutines(opts: {
   sharedDataDir?: string;
   pluginRpc: PluginRpcCaller;
   daemon?: () => Promise<PaseoApi>;
-  deliverText: (target: { chatId: string; threadId?: string; text: string }) => Promise<void>;
+  deliverText: (target: { chatId: string; threadId?: string; replyToId?: string; text: string }) => Promise<void>;
   log: (level: "info" | "warn" | "error", message: string) => void;
 }): Promise<number> {
   const { config, state, dataDir, pluginRpc, daemon, deliverText, log } = opts;
@@ -802,7 +819,7 @@ export async function pollCompletedBotRoutines(opts: {
     bot: BotConfigRecord,
     routine: BotRoutineConfig,
     run: RoutineRunRecord,
-    targets: { chatId: string; threadId?: string }[],
+    targets: { chatId: string; threadId?: string; conversationKey: string }[],
   ): Promise<boolean> => {
     const resolvedApi = await getApi();
     const fullOutput = await fetchFullRunOutput(resolvedApi, run);
@@ -811,7 +828,13 @@ export async function pollCompletedBotRoutines(opts: {
     let allSucceeded = true;
     for (const target of targets) {
       try {
-        await deliverText({ chatId: target.chatId, threadId: target.threadId, text });
+        const replyToId = target.threadId ? resolveThreadReplyToId(state, target) : undefined;
+        await deliverText({
+          chatId: target.chatId,
+          threadId: target.threadId,
+          ...(replyToId ? { replyToId } : {}),
+          text,
+        });
       } catch (error) {
         allSucceeded = false;
         log(
@@ -831,11 +854,11 @@ export async function pollCompletedBotRoutines(opts: {
       const rawTarget = routine.resultsChatId?.trim();
       if (!rawTarget) continue;
       const isDirectTarget = rawTarget.startsWith("group:") || rawTarget.startsWith("dm:");
-      let targets: { chatId: string; threadId?: string }[] | undefined;
+      let targets: { chatId: string; threadId?: string; conversationKey: string }[] | undefined;
       if (isDirectTarget) {
         if (!(await doesConnectionOwnBot(bot))) continue;
         const direct = resolveConversationChatTarget(rawTarget);
-        targets = direct ? [direct] : undefined;
+        targets = direct ? [{ ...direct, conversationKey: rawTarget }] : undefined;
       } else {
         targets = agentChats.get(rawTarget);
       }
