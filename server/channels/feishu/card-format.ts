@@ -16,6 +16,22 @@ interface ParsedSection {
   body: string;
 }
 
+type TableAlign = "left" | "center" | "right";
+
+interface ParsedTable {
+  headers: string[];
+  aligns: TableAlign[];
+  rows: string[][];
+}
+
+type SectionBlock = { kind: "prose"; text: string } | { kind: "table"; table: ParsedTable };
+
+const MAX_NATIVE_TABLES_PER_CARD = 5;
+const MAX_NATIVE_TABLE_COLS = 6;
+const MAX_NATIVE_CELL_VISUAL_WIDTH = 1200;
+const PIPE_ROW_RE = /^\s*\|(.+)\|\s*$/;
+const DELIMITER_ROW_RE = /^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/;
+
 const CHANNEL_PREFIX_RE = /^(?:\s*(?:飞书|feishu|lark)\s*[·•\-—:|/]\s*)+/i;
 const BARE_CHANNEL_RE = /^(?:飞书|feishu|lark)$/i;
 const EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/gu;
@@ -290,7 +306,7 @@ function buildCardShell(params: {
     schema: "2.0",
     config: {
       update_multi: true,
-      width_mode: "default",
+      width_mode: "fill",
       summary: { content: params.summary },
       style: CARD_STYLE,
     },
@@ -457,6 +473,359 @@ function formatStepLines(steps: ReadonlyArray<ProgressStep>): string {
     .join("\n");
 }
 
+function splitPipeCells(line: string): string[] | null {
+  const match = PIPE_ROW_RE.exec(line);
+  if (!match) return null;
+
+  const trimmedEnd = line.trimEnd();
+  let trailingSlashes = 0;
+  for (let i = trimmedEnd.length - 2; i >= 0 && trimmedEnd[i] === "\\"; i -= 1) {
+    trailingSlashes += 1;
+  }
+  if (trailingSlashes % 2 === 1) return null;
+
+  const inner = match[1]!;
+  const cells: string[] = [];
+  let current = "";
+  let backslashes = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch === "\\") {
+      backslashes += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && backslashes % 2 === 0) {
+      cells.push(current);
+      current = "";
+      backslashes = 0;
+      continue;
+    }
+    backslashes = 0;
+    current += ch;
+  }
+  cells.push(current);
+
+  return cells.map((cell) => cell.replace(/\\\|/g, "|").trim());
+}
+
+function parseDelimiterAligns(line: string, expectedCols: number): TableAlign[] | null {
+  if (!DELIMITER_ROW_RE.test(line)) return null;
+  const cells = splitPipeCells(line);
+  if (!cells || cells.length !== expectedCols) return null;
+  const aligns: TableAlign[] = [];
+  for (const cell of cells) {
+    if (!/^:?-{2,}:?$/.test(cell)) return null;
+    if (cell.startsWith(":") && cell.endsWith(":")) {
+      aligns.push("center");
+    } else if (cell.endsWith(":")) {
+      aligns.push("right");
+    } else {
+      aligns.push("left");
+    }
+  }
+  return aligns;
+}
+
+function normalizeRowCells(cells: string[], colCount: number): string[] {
+  if (cells.length === colCount) return cells;
+  if (cells.length < colCount) {
+    return [...cells, ...Array.from({ length: colCount - cells.length }, () => "")];
+  }
+  return [...cells.slice(0, colCount - 1), cells.slice(colCount - 1).join(" | ")];
+}
+
+function parseSectionBlocks(body: string): SectionBlock[] {
+  const lines = body.split("\n");
+  const blocks: SectionBlock[] = [];
+  let proseLines: string[] = [];
+  let fence: { char: "`" | "~"; len: number } | null = null;
+
+  const flushProse = () => {
+    const cleaned = trimSectionEdges(proseLines.join("\n"));
+    if (cleaned) {
+      blocks.push({ kind: "prose", text: cleaned });
+    }
+    proseLines = [];
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (fence) {
+      proseLines.push(line);
+      const trimmed = line.trim();
+      if (
+        trimmed.length >= fence.len &&
+        trimmed[0] === fence.char &&
+        new RegExp(`^${fence.char}{${fence.len},}\\s*$`).test(trimmed)
+      ) {
+        fence = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    const fenceMatch = FENCE_RE.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      fence = { char: marker[0] as "`" | "~", len: marker.length };
+      proseLines.push(line);
+      i += 1;
+      continue;
+    }
+
+    if (i + 2 < lines.length) {
+      const headers = splitPipeCells(line);
+      if (headers && headers.length >= 2) {
+        const aligns = parseDelimiterAligns(lines[i + 1]!, headers.length);
+        const firstRowLine = lines[i + 2]!;
+        const firstRow = !FENCE_RE.test(firstRowLine) ? splitPipeCells(firstRowLine) : null;
+        if (aligns && firstRow) {
+          flushProse();
+          const rows: string[][] = [normalizeRowCells(firstRow, headers.length)];
+          let k = i + 3;
+          while (k < lines.length && !FENCE_RE.test(lines[k]!)) {
+            const nextCells = splitPipeCells(lines[k]!);
+            if (!nextCells) break;
+            rows.push(normalizeRowCells(nextCells, headers.length));
+            k += 1;
+          }
+          blocks.push({ kind: "table", table: { headers, aligns, rows } });
+          i = k;
+          continue;
+        }
+      }
+    }
+
+    proseLines.push(line);
+    i += 1;
+  }
+
+  flushProse();
+  return blocks;
+}
+
+function cleanHeaderName(raw: string): string {
+  return raw
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/\*\*/g, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeCellMarkdown(raw: string): string {
+  return raw.replace(/<br\s*\/?>/gi, "\n").trim();
+}
+
+function stripCellMarkdownForWidth(raw: string): string {
+  return raw
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/\[([^\]]*)\]\([^)\n]*\)/g, "$1")
+    .replace(/<\/?(?:font|text_tag)\b[^>]*>/gi, "")
+    .replace(/\*\*|__|`/g, "")
+    .trim();
+}
+
+function isWideCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff01 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function visualWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    if (ch === "\r" || ch === "\n") continue;
+    const cp = ch.codePointAt(0)!;
+    width += isWideCodePoint(cp) ? 2 : 1;
+  }
+  return width;
+}
+
+function cellVisualWidth(cell: string): number {
+  return visualWidth(stripCellMarkdownForWidth(cell));
+}
+
+function computeColumnWidths(headers: string[], rows: string[][]): string[] {
+  const colCount = headers.length;
+  const weights: number[] = [];
+  for (let i = 0; i < colCount; i += 1) {
+    const hWidth = visualWidth(cleanHeaderName(headers[i] ?? ""));
+    let maxCellWidth = 1;
+    for (const row of rows) {
+      maxCellWidth = Math.max(maxCellWidth, cellVisualWidth(row[i] ?? ""));
+    }
+    weights.push(Math.max(Math.ceil(hWidth / 1.6), Math.pow(Math.max(1, maxCellWidth), 0.6) * 2));
+  }
+
+  const minPct = Math.min(12, Math.max(8, Math.floor(60 / colCount)));
+  const maxPct = Math.max(60, 100 - (colCount - 1) * minPct);
+  const totalWeight = weights.reduce((sum, w) => sum + w, 0) || colCount;
+  const idealPcts = weights.map((w) => (w / totalWeight) * 100);
+  const pcts = idealPcts.map((ideal) => Math.min(maxPct, Math.max(minPct, Math.round(ideal))));
+
+  let diff = 100 - pcts.reduce((sum, p) => sum + p, 0);
+  while (diff > 0) {
+    let bestIdx = -1;
+    let bestScore = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < colCount; i += 1) {
+      if (pcts[i]! >= maxPct) continue;
+      const score = idealPcts[i]! - pcts[i]!;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) {
+      bestIdx = 0;
+    }
+    pcts[bestIdx]! += 1;
+    diff -= 1;
+  }
+
+  while (diff < 0) {
+    let bestIdx = -1;
+    let bestScore = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < colCount; i += 1) {
+      if (pcts[i]! <= minPct) continue;
+      const score = pcts[i]! - idealPcts[i]!;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) break;
+    pcts[bestIdx]! -= 1;
+    diff += 1;
+  }
+
+  return pcts.map((p) => `${p}%`);
+}
+
+function buildNativeTableElement(table: ParsedTable): Record<string, unknown> {
+  const widths = computeColumnWidths(table.headers, table.rows);
+  return {
+    tag: "table",
+    page_size: Math.min(10, Math.max(1, table.rows.length)),
+    row_height: "auto",
+    row_max_height: "999px",
+    freeze_first_column: false,
+    header_style: {
+      text_align: "left",
+      text_size: "normal",
+      background_style: "grey",
+      bold: true,
+      lines: 2,
+    },
+    columns: table.headers.map((header, i) => ({
+      name: `col_${i}`,
+      display_name: cleanHeaderName(header),
+      data_type: "markdown",
+      width: widths[i]!,
+      horizontal_align: table.aligns[i] ?? "left",
+      vertical_align: "top",
+    })),
+    rows: table.rows.map((row) => {
+      const record: Record<string, string> = {};
+      for (let i = 0; i < table.headers.length; i += 1) {
+        record[`col_${i}`] = normalizeCellMarkdown(row[i] ?? "");
+      }
+      return record;
+    }),
+  };
+}
+
+function formatFallbackTableMarkdown(table: ParsedTable): string {
+  return table.rows
+    .map((row, rowIndex) => {
+      const rawLead = normalizeCellMarkdown(row[0] ?? "")
+        .replace(/\n+/g, " ")
+        .replace(/^\*\*|\*\*$/g, "")
+        .trim();
+      const lines = [`**${rawLead || `#${rowIndex + 1}`}**`];
+      for (let colIdx = 1; colIdx < table.headers.length; colIdx += 1) {
+        const val = normalizeCellMarkdown(row[colIdx] ?? "");
+        if (!val) continue;
+        const header = cleanHeaderName(table.headers[colIdx] ?? `列${colIdx + 1}`) || `列${colIdx + 1}`;
+        lines.push(`- **${header}**：${val}`);
+      }
+      return lines.join("\n");
+    })
+    .join("\n\n");
+}
+
+function buildAdaptiveSectionElements(sections: ParsedSection[]): {
+  elements: Record<string, unknown>[];
+  hasTables: boolean;
+} {
+  const elements: Record<string, unknown>[] = [];
+  let nativeTableCount = 0;
+  let hasTables = false;
+
+  for (const section of sections) {
+    const blocks = parseSectionBlocks(section.body);
+    if (!blocks.some((block) => block.kind === "table")) {
+      elements.push(sectionColumnSet(section.title, section.body, "cus-section-bg"));
+      continue;
+    }
+
+    hasTables = true;
+    let pendingTitle: string | null = section.title;
+    let proseBuffer: string[] = [];
+
+    const flushProseBuffer = () => {
+      if (pendingTitle || proseBuffer.length > 0) {
+        elements.push(sectionColumnSet(pendingTitle, proseBuffer.join("\n\n"), "cus-section-bg"));
+        pendingTitle = null;
+        proseBuffer = [];
+      }
+    };
+
+    for (const block of blocks) {
+      if (block.kind === "prose") {
+        proseBuffer.push(block.text);
+        continue;
+      }
+
+      const colCount = block.table.headers.length;
+      const maxCellWidth = Math.max(
+        0,
+        ...block.table.headers.map(cellVisualWidth),
+        ...block.table.rows.flatMap((row) => row.map(cellVisualWidth)),
+      );
+      const isTierA =
+        colCount >= 2 &&
+        colCount <= MAX_NATIVE_TABLE_COLS &&
+        maxCellWidth <= MAX_NATIVE_CELL_VISUAL_WIDTH &&
+        nativeTableCount < MAX_NATIVE_TABLES_PER_CARD;
+
+      if (isTierA) {
+        flushProseBuffer();
+        // Feishu Card 2.0 requires native `table` elements at root `body.elements`, never nested inside `column_set`.
+        elements.push(buildNativeTableElement(block.table));
+        nativeTableCount += 1;
+      } else {
+        proseBuffer.push(formatFallbackTableMarkdown(block.table));
+      }
+    }
+
+    flushProseBuffer();
+  }
+
+  return { elements, hasTables };
+}
+
 function buildTracePanel(steps: ReadonlyArray<ProgressStep>, elapsedSeconds: number): Record<string, unknown> {
   return {
     tag: "collapsible_panel",
@@ -545,15 +914,12 @@ export function buildAnswerCard(
   const extraKeys = taskKeys.slice(2);
   if (extraKeys.length > 0 && sections.length > 0) {
     const badgeLine = extraKeys.map((key) => `<text_tag color='neutral'>${key}</text_tag>`).join(" ");
+    const firstBody = sections[0]!.body.trim();
     sections[0] = {
       ...sections[0]!,
-      body: `${badgeLine}\n\n${sections[0]!.body}`.trim(),
+      body: firstBody ? `${badgeLine}\n\n${firstBody}` : badgeLine,
     };
   }
-
-  const sectionElements = sections.map((section) =>
-    sectionColumnSet(section.title, section.body, "cus-section-bg"),
-  );
 
   const subtitle =
     steps.length > 0
@@ -564,7 +930,7 @@ export function buildAnswerCard(
   const summarySource = sections[0]?.title || markdown.split("\n")[0] || "处理完成";
   const summary = summarySource.slice(0, 60);
 
-  const build = (includeTrace: boolean) =>
+  const build = (elements: Record<string, unknown>[], includeTrace: boolean) =>
     buildCardShell({
       title,
       subtitle,
@@ -573,15 +939,31 @@ export function buildAnswerCard(
       tags: headerTags,
       elements:
         includeTrace && steps.length > 0
-          ? [...sectionElements, buildTracePanel(steps, elapsed)]
-          : sectionElements,
+          ? [...elements, buildTracePanel(steps, elapsed)]
+          : elements,
     });
 
-  const withTrace = build(steps.length > 0);
-  if (steps.length > 0 && Buffer.byteLength(JSON.stringify(withTrace), "utf8") > maxBytes) {
-    return build(false);
+  const { elements: adaptiveElements, hasTables } = buildAdaptiveSectionElements(sections);
+  const firstAttempt = build(adaptiveElements, steps.length > 0);
+  if (Buffer.byteLength(JSON.stringify(firstAttempt), "utf8") <= maxBytes) {
+    return firstAttempt;
   }
-  return withTrace;
+
+  if (steps.length > 0) {
+    const withoutTrace = build(adaptiveElements, false);
+    if (!hasTables || Buffer.byteLength(JSON.stringify(withoutTrace), "utf8") <= maxBytes) {
+      return withoutTrace;
+    }
+  }
+
+  if (hasTables) {
+    const plainElements = sections.map((section) =>
+      sectionColumnSet(section.title, section.body, "cus-section-bg"),
+    );
+    return build(plainElements, false);
+  }
+
+  return firstAttempt;
 }
 
 /** Build the abandoned / failed Card 2.0 payload. */
@@ -631,6 +1013,33 @@ function collectMarkdownText(node: unknown, out: string[]): void {
     return;
   }
   const record = node as Record<string, unknown>;
+  if (record.tag === "table") {
+    const colNames: string[] = [];
+    if (Array.isArray(record.columns)) {
+      for (const col of record.columns) {
+        if (!col || typeof col !== "object") continue;
+        const colRecord = col as Record<string, unknown>;
+        if (typeof colRecord.name === "string") colNames.push(colRecord.name);
+        if (typeof colRecord.display_name === "string" && colRecord.display_name) {
+          out.push(colRecord.display_name);
+        }
+      }
+    }
+    if (Array.isArray(record.rows)) {
+      for (const row of record.rows) {
+        if (!row || typeof row !== "object") continue;
+        const rowRecord = row as Record<string, unknown>;
+        const keys = colNames.length > 0 ? colNames : Object.keys(rowRecord);
+        for (const key of keys) {
+          const value = rowRecord[key];
+          if (typeof value === "string" && value) {
+            out.push(value);
+          }
+        }
+      }
+    }
+    return;
+  }
   if (record.tag === "markdown" && typeof record.content === "string") {
     out.push(record.content);
   }

@@ -50,7 +50,7 @@ test("buildProgressCard：符合 Card 2.0 规范（schema/header/style/焦点与
   assert.equal(card.schema, "2.0");
   const config = card.config as Record<string, unknown>;
   assert.equal(config.update_multi, true);
-  assert.equal(config.width_mode, "default");
+  assert.equal(config.width_mode, "fill");
   const style = config.style as { color: Record<string, { light_mode: string; dark_mode: string }> };
   assert.ok(style.color["cus-section-bg"]?.light_mode);
   assert.ok(style.color["cus-active-bg"]?.dark_mode);
@@ -251,4 +251,224 @@ test("Card 2.0 column 节点不包含 im/v1/messages 拒绝的 corner_radius 属
     false,
   );
   assert.equal(hasColumnCornerRadius(buildAbandonCard("中止")), false);
+});
+
+test("buildAnswerCard：全宽卡片与 Tier A 原生自适应 table 渲染（含 <br>、转义竖线与列宽占比）", () => {
+  const longDesc =
+    "该项用于验证长描述列在宽卡片中的自适应列宽分配能力，包含多阶段状态核对、超时保护参数确认、边界用例回放以及输出格式一致性检验，确保宽字段不会挤压为极窄竖条导致阅读困难。";
+  const raw = [
+    '::task{key="TASK-201"}',
+    '::task{key="TASK-202"}',
+    '::task{key="TASK-203"}',
+    "",
+    "## 明细对比",
+    "以下为本轮巡检汇总：",
+    "",
+    "| 序号 | **状态 \\| 备注**<br>`说明` | 详细说明 | 耗时 (ms) |",
+    "| :--- | :---: | :--- | ---: |",
+    `| 1 | 正常 \\| 已确认 | ${longDesc}<br>补充：参见 [文档](https://example.com/guide) | 12 |`,
+    "| 2 | 待复核 | 第一行说明<br/>第二行说明 | 8 |",
+    "",
+    "表后补充结论。",
+    "",
+    "## 纯表分区",
+    "| 编号 | 指标 |",
+    "| --- | ---: |",
+    "| A | 99 |",
+  ].join("\n");
+
+  const card = buildAnswerCard(raw, { connectionName: "飞书 · 巡检助手" });
+  const config = card.config as Record<string, unknown>;
+  assert.equal(config.width_mode, "fill");
+
+  const body = card.body as { elements: Array<Record<string, unknown>> };
+  // 验证没有任何 column_set 内部嵌套 table
+  for (const el of body.elements) {
+    if (el.tag === "column_set") {
+      assert.ok(!collectTags(el).includes("table"), "table 不得嵌套在 column_set 内");
+    }
+  }
+
+  const rootTables = body.elements.filter((el) => el.tag === "table");
+  assert.equal(rootTables.length, 2);
+
+  // 第一张表：导语 column_set 在前（含 extraKeys），table 在中，表后总结 column_set 在后
+  assert.equal(body.elements[0]?.tag, "column_set");
+  assert.equal(body.elements[1]?.tag, "table");
+  assert.equal(body.elements[2]?.tag, "column_set");
+  assert.equal(body.elements[3]?.tag, "column_set");
+  assert.equal(body.elements[4]?.tag, "table");
+
+  const firstIntroMd = extractCardMarkdown({ body: { elements: [body.elements[0]] } });
+  assert.match(firstIntroMd, /^<text_tag color='neutral'>TASK-203<\/text_tag>/m);
+  assert.match(firstIntroMd, /以下为本轮巡检汇总/);
+
+  // 只有标题无表前正文的分区：只渲染标题，不产生“（无内容）”
+  const headingOnlyMd = extractCardMarkdown({ body: { elements: [body.elements[3]] } });
+  assert.match(headingOnlyMd, /纯表分区/);
+  assert.ok(!headingOnlyMd.includes("（无内容）"));
+
+  const table1 = rootTables[0] as {
+    tag: string;
+    page_size: number;
+    row_height: string;
+    row_max_height: string;
+    freeze_first_column: boolean;
+    header_style: Record<string, unknown>;
+    columns: Array<{
+      name: string;
+      display_name: string;
+      data_type: string;
+      width: string;
+      horizontal_align: string;
+      vertical_align: string;
+    }>;
+    rows: Array<Record<string, string>>;
+  };
+
+  assert.equal(table1.page_size, 2);
+  assert.equal(table1.row_height, "auto");
+  assert.equal(table1.row_max_height, "999px");
+  assert.equal(table1.freeze_first_column, false);
+  assert.deepEqual(table1.header_style, {
+    text_align: "left",
+    text_size: "normal",
+    background_style: "grey",
+    bold: true,
+    lines: 2,
+  });
+
+  assert.equal(table1.columns.length, 4);
+  assert.equal(table1.columns[0]?.display_name, "序号");
+  assert.equal(table1.columns[1]?.display_name, "状态 | 备注 说明");
+  assert.equal(table1.columns[1]?.horizontal_align, "center");
+  assert.equal(table1.columns[3]?.horizontal_align, "right");
+  assert.ok(table1.columns.every((c) => c.data_type === "markdown" && c.vertical_align === "top"));
+
+  const widths = table1.columns.map((c) => Number.parseInt(c.width, 10));
+  assert.ok(table1.columns.every((c) => /^\d+%$/.test(c.width)));
+  assert.equal(widths.reduce((sum, w) => sum + w, 0), 100);
+  assert.ok(widths.every((w) => w >= 12));
+  assert.ok(widths[2]! >= widths[0]! * 2, `长描述列宽(${widths[2]}%)应显著大于窄数字列(${widths[0]}%)`);
+
+  assert.equal(table1.rows[0]?.col_1, "正常 | 已确认");
+  assert.equal(table1.rows[0]?.col_2, `${longDesc}\n补充：参见 [文档](https://example.com/guide)`);
+  assert.equal(table1.rows[1]?.col_2, "第一行说明\n第二行说明");
+
+  const fullMd = extractCardMarkdown(card);
+  assert.match(fullMd, /状态 \| 备注 说明/);
+  assert.match(fullMd, /第一行说明\n第二行说明/);
+  assert.match(fullMd, /表后补充结论/);
+});
+
+test("buildAnswerCard：代码块中的 Markdown 管道表格保持原样不转换", () => {
+  const raw = [
+    "## 示例",
+    "```md",
+    "| 列一 | 列二 |",
+    "| --- | --- |",
+    "| 值一 | 值二 |",
+    "```",
+  ].join("\n");
+
+  const card = buildAnswerCard(raw, { connectionName: "飞书 · 示例" });
+  const tags = collectTags(card.body);
+  assert.ok(!tags.includes("table"), "fenced code block 内的表格不应转为原生 table");
+  const md = extractCardMarkdown(card);
+  assert.match(md, /```md[\s\S]*\| 列一 \| 列二 \|[\s\S]*```/);
+});
+
+test("buildAnswerCard：Tier B 降级（>=7 列超宽、单元格视觉宽 >1200、第 6+ 张表）", () => {
+  // 1) >= 7 列降级
+  const wideHeaders = "| C1 | C2 | C3 | C4 | C5 | C6 | C7 |";
+  const wideDelim = "| --- | --- | --- | --- | --- | --- | --- |";
+  const wideRow = "| 项目甲 | v1 | v2 | v3 | v4 | v5 | v6 |";
+  const wideCard = buildAnswerCard(`## 宽表\n${wideHeaders}\n${wideDelim}\n${wideRow}`);
+  assert.ok(!collectTags(wideCard.body).includes("table"));
+  const wideMd = extractCardMarkdown(wideCard);
+  assert.match(wideMd, /\*\*项目甲\*\*/);
+  assert.match(wideMd, /- \*\*C7\*\*：v6/);
+
+  // 2) 单单元格视觉宽度 > 1200 降级；而剥离长 URL 后 <= 1200 保持 Tier A
+  const longText = "说明".repeat(310); // 620 CJK chars -> visual width 1240 > 1200
+  const longCellCard = buildAnswerCard(
+    `## 超长单元格\n| 名称 | 详情 |\n| --- | --- |\n| 条目1 | ${longText} |`,
+  );
+  assert.ok(!collectTags(longCellCard.body).includes("table"));
+  const longCellMd = extractCardMarkdown(longCellCard);
+  assert.match(longCellMd, /\*\*条目1\*\*/);
+  assert.match(longCellMd, new RegExp(`- \\*\\*详情\\*\\*：${longText.slice(0, 20)}`));
+
+  const longLinkCard = buildAnswerCard(
+    `## 长链接标签\n| 名称 | 链接 |\n| --- | --- |\n| 条目1 | [查看](https://example.com/${"a".repeat(1300)}) |`,
+  );
+  assert.ok(collectTags(longLinkCard.body).includes("table"), "去除 Markdown 链接 URL 后视觉宽度应 <= 1200");
+
+  // 3) 单卡第 6 张表降级
+  const sixTables = Array.from({ length: 6 }, (_, idx) =>
+    [
+      `表格 ${idx + 1}：`,
+      "| 名称 | 数值 |",
+      "| --- | ---: |",
+      `| 行${idx + 1} | ${idx + 10} |`,
+    ].join("\n"),
+  ).join("\n\n");
+  const multiTableCard = buildAnswerCard(sixTables);
+  const body = multiTableCard.body as { elements: Array<Record<string, unknown>> };
+  const nativeTables = body.elements.filter((el) => el.tag === "table");
+  assert.equal(nativeTables.length, 5);
+  const multiMd = extractCardMarkdown(multiTableCard);
+  assert.match(multiMd, /\*\*行6\*\*[\s\S]*- \*\*数值\*\*：15/);
+});
+
+test("buildAnswerCard：maxBytes 三级降级兜底（含轨迹→仅原生表→纯 column_set）", () => {
+  const rows = Array.from({ length: 18 }, (_, i) => `| item_${i + 1} | ${"描述文本".repeat(6)} | ${i + 1} |`).join("\n");
+  const raw = [
+    "## 结果",
+    "| 名称 | 说明 | 编号 |",
+    "| --- | --- | ---: |",
+    rows,
+  ].join("\n");
+  const steps: ProgressStep[] = Array.from({ length: 6 }, (_, idx) => ({
+    id: `step-${idx}`,
+    label: `执行步骤 ${idx + 1}`,
+    detail: "detail-item",
+    status: "done" as const,
+  }));
+
+  const cardFull = buildAnswerCard(raw, {
+    progress: { elapsedSeconds: 8, activeLabel: "完成", steps },
+    maxBytes: 100_000,
+  });
+  assert.ok(collectTags(cardFull.body).includes("table"));
+  assert.ok(collectTags(cardFull.body).includes("collapsible_panel"));
+
+  const cardNativeOnlyRef = buildAnswerCard(raw, {
+    progress: null,
+    maxBytes: 100_000,
+  });
+  const nativeOnlyBytes = Buffer.byteLength(JSON.stringify(cardNativeOnlyRef), "utf8");
+  const fullBytes = Buffer.byteLength(JSON.stringify(cardFull), "utf8");
+  assert.ok(nativeOnlyBytes < fullBytes);
+
+  // 档位 ②：超过 fullBytes 但能容纳仅原生表格
+  const cardLevel2 = buildAnswerCard(raw, {
+    progress: { elapsedSeconds: 8, activeLabel: "完成", steps },
+    maxBytes: nativeOnlyBytes + 100,
+  });
+  const level2Tags = collectTags(cardLevel2.body);
+  assert.ok(level2Tags.includes("table"), "档位 ② 应保留原生 table");
+  assert.ok(!level2Tags.includes("collapsible_panel"), "档位 ② 应丢弃 collapsible_panel");
+
+  // 档位 ③：连仅原生表格也超限，退回纯 sectionColumnSet
+  const cardLevel3 = buildAnswerCard(raw, {
+    progress: { elapsedSeconds: 8, activeLabel: "完成", steps },
+    maxBytes: nativeOnlyBytes - 50,
+  });
+  const level3Tags = collectTags(cardLevel3.body);
+  assert.ok(!level3Tags.includes("table"), "档位 ③ 应退回纯 column_set");
+  assert.ok(!level3Tags.includes("collapsible_panel"));
+  const level3Md = extractCardMarkdown(cardLevel3);
+  assert.match(level3Md, /\| 名称 \| 说明 \| 编号 \|/);
+  assert.match(level3Md, /\| item_18 \|/);
 });
