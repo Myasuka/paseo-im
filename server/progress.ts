@@ -16,7 +16,7 @@ export interface ProgressSink {
   /** In-place completion for edit/stream channels; null means the bridge must
    * deliver every chunk itself. */
   finish(answer: string): Promise<SendResult | null>;
-  abandon(reason?: string): Promise<void>;
+  abandon(reason?: string): Promise<boolean>;
 }
 
 function formatFallbackSnapshot(snapshot: StreamProgressUpdate): string {
@@ -118,16 +118,21 @@ export function createProgressSink(
       }
       return null;
     },
-    async abandon(reason) {
+    async abandon(reason): Promise<boolean> {
       if (mode === "edit" && messageId) {
         await editInPlace("任务未完成，请在 Paseo 中查看详情。");
-        return;
+        return false;
       }
       if (mode === "stream" && streamId && adapter.streamAbandon) {
-        await adapter.streamAbandon(streamId, reason).catch((error) => {
+        try {
+          const replaced = await adapter.streamAbandon(streamId, reason);
+          return Boolean(reason) && replaced !== false;
+        } catch (error) {
           log("warn", `进度流中止失败：${(error as Error).message}`);
-        });
+          return false;
+        }
       }
+      return false;
     },
   };
 }

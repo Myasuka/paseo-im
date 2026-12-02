@@ -654,6 +654,10 @@ export class Manager {
     if (!orphans.length) return;
     console.log(`[paseo-im ${connection.channel}/${connection.name}] 恢复 ${orphans.length} 条中断的在途回复。`);
     for (const job of orphans) {
+      if (job.deadlineAt !== null && job.dispatch === "sent") {
+        this.deferred.track(job.messageId);
+        continue;
+      }
       void entry.bridge.rerunQueued(job.messageId, waitUntilReady).catch((error) => {
         console.error(`[paseo-im ${connection.channel}/${connection.name}] 恢复失败（${job.messageId}）：${(error as Error).message}`);
       });
@@ -694,10 +698,11 @@ export class Manager {
   }
 
   private async sweepDeferred(jobId: string): Promise<boolean> {
-    for (const entry of this.active.values()) {
+    for (const [id, entry] of this.active.entries()) {
       const job = entry.state.job(jobId);
       if (!job) continue;
       if (job.delivery === "done") return true;
+      if (!this.ready.has(id)) return false;
       if (job.deadlineAt && Date.now() < job.deadlineAt) return false;
       return entry.bridge.resumeDeferred(jobId);
     }

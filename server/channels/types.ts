@@ -42,7 +42,7 @@ export interface ChannelAdapter {
   streamUpdate?(streamId: string, update: StreamProgressUpdate): Promise<void>;
   streamAppend?(streamId: string, text: string): Promise<void>;
   streamFinish?(streamId: string, text: string): Promise<{ messageId?: string }>;
-  streamAbandon?(streamId: string, reason?: string): Promise<void>;
+  streamAbandon?(streamId: string, reason?: string): Promise<boolean | void>;
   sendTyping?(chatId: string): Promise<void>;
   addReaction?(messageId: string, chatId: string, emoji: string): Promise<void>;
   removeReaction?(messageId: string, chatId: string, emoji: string): Promise<void>;

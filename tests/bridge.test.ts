@@ -821,11 +821,128 @@ test("deliver：秒回 ⏳ 表情，成功时移除 ⏳ 并添加 ✅；失败�
   assert.ok(!events.includes("add:m-fail:✅"));
   assert.equal(abandons.length, 1);
   assert.match(abandons[0] ?? "", /执行报错/);
+  assert.equal(sent.length, 0);
   assert.equal(unsubscribed, true);
 
   await state.drain();
   await rm(root, { recursive: true, force: true });
   deferred.stop();
+});
+
+test("流式超时：streamAbandon 就地更新成功时不重复发文本；返回 false 时回退 sendText", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+
+  const runCase = async (abandonResult: boolean | undefined) => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-stream-timeout-"));
+    const state = new StateStore(CONNECTION_ID, root);
+    await state.load();
+    const queue = new AgentQueue();
+    const deferred = new DeferredRegistry({ sweep: async () => false, intervalMs: 60_000 });
+    const controller = new AbortController();
+    const sent: OutboundText[] = [];
+    const abandons: (string | undefined)[] = [];
+
+    const streamAdapter: ChannelAdapter = {
+      channel: "feishu",
+      capabilities: {
+        progress: "stream",
+        markdown: "native",
+        uploadImage: true,
+        uploadFile: true,
+        reactions: true,
+        typing: false,
+        maxChunkChars: 4000,
+        threads: false,
+      },
+      async start() {},
+      async stop() {},
+      async sendText(outbound) {
+        sent.push(outbound);
+        return { messageId: `out-${sent.length}` };
+      },
+      async addReaction() {},
+      async removeReaction() {},
+      async streamStart() {
+        return { streamId: "stream-timeout-1" };
+      },
+      async streamUpdate() {},
+      async streamFinish() {
+        return { messageId: "card-msg-1" };
+      },
+      async streamAbandon(_streamId, reason) {
+        abandons.push(reason);
+        return abandonResult;
+      },
+    };
+
+    const handle = {
+      id: AGENT_ID,
+      async refresh() {
+        return {
+          agent: {
+            id: AGENT_ID,
+            status: "idle",
+            archivedAt: null,
+            activeTurn: false,
+            workspaceId: "ws-1",
+            cwd: "/tmp",
+            pendingPermissions: null,
+          },
+        };
+      },
+      async send() {},
+      waitForFinish: () => Promise.withResolvers<unknown>().promise,
+      async respondToPermission() {},
+      timeline: {
+        refetch: async () => ({ epoch: "e1", entries: [], error: null }),
+      },
+    };
+
+    const deps: BridgeDeps = {
+      connectionId: CONNECTION_ID,
+      config: () => connection({ kind: "agent", agentId: AGENT_ID, sharedHistory: false }),
+      adapter: () => streamAdapter,
+      state,
+      queue,
+      daemon: async () => ({ agents: { ref: () => handle } }) as unknown as PaseoApi,
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track: (id) => deferred.track(id), resolve: (id) => deferred.resolve(id) },
+      signal: controller.signal,
+      log: () => {},
+    };
+    const bridge = new Bridge(deps, new Router(deps.daemon));
+
+    const msgId = `m-timeout-${String(abandonResult)}`;
+    await bridge.handle(dmMessage({ messageId: msgId }));
+    for (let i = 0; i < 200 && state.job(msgId)?.dispatch !== "sent"; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(() => resolve()));
+    }
+    assert.equal(state.job(msgId)?.dispatch, "sent");
+
+    t.mock.timers.tick(31 * 60_000);
+    await queue.run(`conversation:${CONNECTION_ID}:dm:100`, async () => {});
+
+    assert.equal(abandons.length, 1);
+    assert.match(abandons[0] ?? "", /等待模型回复超时/);
+    assert.ok(state.job(msgId)?.deadlineAt, "应登记补发时限");
+    assert.equal(deferred.count(), 1);
+    if (abandonResult === false) {
+      assert.equal(sent.length, 1);
+      assert.match(sent[0]?.text ?? "", /等待模型回复超时/);
+    } else {
+      assert.equal(sent.length, 0);
+    }
+
+    controller.abort();
+    await queue.idle();
+    await state.drain();
+    await rm(root, { recursive: true, force: true });
+    deferred.stop();
+  };
+
+  await runCase(true);
+  await runCase(undefined);
+  await runCase(false);
 });
 
 test("同群多连接共享队列不互相队头阻塞", async () => {

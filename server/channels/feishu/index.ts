@@ -882,23 +882,26 @@ export class FeishuAdapter implements ChannelAdapter {
     return run;
   }
 
-  async streamAbandon(streamId: string, reason?: string): Promise<void> {
+  async streamAbandon(streamId: string, reason?: string): Promise<boolean> {
     const record = this.#streams.get(streamId);
-    if (!record || record.finished) return;
+    if (!record || record.finished) return false;
     this.#streams.delete(streamId);
     record.finished = true;
     record.pendingProgress = null;
 
-    const run = record.chain.then(async (): Promise<void> => {
-      if (!record.cardId || record.broken) return;
+    const run = record.chain.then(async (): Promise<boolean> => {
+      if (!record.cardId || record.broken) return false;
       const card = buildAbandonCard(reason, {
         connectionName: this.#ctx.config.name,
         progress: record.lastProgress,
       });
-      await this.#pushCard(record, card);
+      return await this.#pushCard(record, card);
     });
-    record.chain = run.catch(() => {});
-    await run;
+    record.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   async addReaction(messageId: string, _chatId: string, emoji: string): Promise<void> {

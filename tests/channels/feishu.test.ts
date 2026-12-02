@@ -795,7 +795,8 @@ test("流式进度：并发 streamUpdate 队列合并多条未消费更新后按
   });
   releaseFirst.resolve();
   await Promise.all([p1, p2, p3]);
-  await harness.adapter.streamAbandon!(streamId, "上游失败");
+  const abandoned = await harness.adapter.streamAbandon!(streamId, "上游失败");
+  assert.equal(abandoned, true);
 
   assert.deepEqual(
     harness.lark.cardUpdates.map((entry) => entry.sequence),
@@ -805,6 +806,30 @@ test("流式进度：并发 streamUpdate 队列合并多条未消费更新后按
   assert.ok(!cardContent(harness.lark.cardUpdates[1]?.data).includes("第二步被跳过"));
   assert.equal((harness.lark.cardUpdates[2]?.data.header as { template: string }).template, "orange");
   assert.match(cardContent(harness.lark.cardUpdates[2]?.data), /上游失败/);
+});
+
+test("流式进度：streamAbandon 返回值语义（成功为 true，重复调用/建卡失败/更新失败为 false）", async () => {
+  // 1) 正常建卡与推送中止卡返回 true；重复调用已结束的流返回 false
+  const okHarness = await createHarness();
+  await okHarness.adapter.start();
+  const { streamId: okStreamId } = await okHarness.adapter.streamStart!("oc_group1");
+  assert.equal(await okHarness.adapter.streamAbandon!(okStreamId, "任务失败"), true);
+  assert.equal(await okHarness.adapter.streamAbandon!(okStreamId, "重复调用"), false);
+
+  // 2) cardkit 建卡失败（broken / cardId 为 null）时 streamAbandon 返回 false
+  const brokenCreateHarness = await createHarness();
+  await brokenCreateHarness.adapter.start();
+  brokenCreateHarness.lark.cardError = new Error("cardkit create failed (40999)");
+  const { streamId: brokenStreamId } = await brokenCreateHarness.adapter.streamStart!("oc_group1");
+  assert.equal(await brokenCreateHarness.adapter.streamAbandon!(brokenStreamId, "上游超时"), false);
+  assert.equal(brokenCreateHarness.lark.cardUpdates.length, 0);
+
+  // 3) cardkit 更新卡片失败时 streamAbandon 返回 false
+  const brokenUpdateHarness = await createHarness();
+  await brokenUpdateHarness.adapter.start();
+  const { streamId: failUpdateStreamId } = await brokenUpdateHarness.adapter.streamStart!("oc_group1");
+  brokenUpdateHarness.lark.cardUpdateError = new Error("card update failed (99991663)");
+  assert.equal(await brokenUpdateHarness.adapter.streamAbandon!(failUpdateStreamId, "上游超时"), false);
 });
 
 test("流式进度：cardkit 无权限 → 警告并回退为直接发送", async () => {

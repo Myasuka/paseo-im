@@ -548,9 +548,8 @@ export class Bridge {
       settled = true;
       observeController.abort();
       if (error instanceof DeferredTimeoutError) {
-        await sink
-          .abandon("等待模型回复超时。任务仍在后台运行，完成后会把结果补发到这里。")
-          .catch(() => {});
+        const timeoutText = "等待模型回复超时。任务仍在后台运行，完成后会把结果补发到这里。";
+        const abandonedInPlace = await sink.abandon(timeoutText).catch(() => false);
         if (this.deps.signal.aborted) return;
         const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
         this.deps.log("error", `投递失败（${jobId}）：${raw}`);
@@ -560,13 +559,15 @@ export class Bridge {
           if (entry) entry.deadlineAt = Date.now() + 60_000;
         });
         this.deps.deferred.track(jobId);
-        await readAdapter()
-          .sendText({
-            chatId: job.chatId,
-            threadId: job.threadId ?? undefined,
-            text: "等待模型回复超时。任务仍在后台运行，完成后会把结果补发到这里。",
-          })
-          .catch(() => {});
+        if (!abandonedInPlace) {
+          await readAdapter()
+            .sendText({
+              chatId: job.chatId,
+              threadId: job.threadId ?? undefined,
+              text: timeoutText,
+            })
+            .catch(() => {});
+        }
         return;
       }
       if (this.manuallyStoppedJobs.delete(jobId)) {
@@ -578,16 +579,18 @@ export class Bridge {
         return;
       }
       const text = userMessage(error);
-      await sink.abandon(text).catch(() => {});
+      const abandonedInPlace = await sink.abandon(text).catch(() => false);
       await swapReaction(false);
       if (this.deps.signal.aborted) return;
       const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
       this.deps.log("error", `投递失败（${jobId}）：${raw}`);
       this.deps.log("error", `投递失败原因（${jobId}）：${text}`);
       state.updateJob(jobId, { failure: text });
-      await readAdapter()
-        .sendText({ chatId: job.chatId, threadId: job.threadId ?? undefined, text })
-        .catch(() => {});
+      if (!abandonedInPlace) {
+        await readAdapter()
+          .sendText({ chatId: job.chatId, threadId: job.threadId ?? undefined, text })
+          .catch(() => {});
+      }
     } finally {
       settled = true;
       observeController.abort();
